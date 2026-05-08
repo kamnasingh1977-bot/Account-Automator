@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useLocation } from "wouter";
 import { useSendCode, useVerifyCode, useGetAuthStatus } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -6,12 +7,14 @@ import { Label } from "@/components/ui/label";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/hooks/use-toast";
+import welcomeBanner from "@assets/photo_2026-05-08_22-03-59_1778258529001.jpg";
 
 export default function AuthPage() {
   const { data: auth, isLoading: authLoading } = useGetAuthStatus();
   const sendCode = useSendCode();
   const verifyCode = useVerifyCode();
   const { toast } = useToast();
+  const [, navigate] = useLocation();
 
   const [step, setStep] = useState<"phone" | "code">("phone");
   const [phone, setPhone] = useState("");
@@ -25,86 +28,113 @@ export default function AuthPage() {
 
   if (auth?.loggedIn) {
     return (
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-primary mb-2">SYSTEM STATUS: ONLINE</h1>
-          <p className="text-muted-foreground">Active connection established.</p>
+      <div className="space-y-6 max-w-2xl">
+        {/* Welcome Banner */}
+        <div className="relative rounded-lg overflow-hidden border border-primary/30">
+          <img
+            src={welcomeBanner}
+            alt="Midnight Auto DM"
+            className="w-full h-56 object-cover object-top opacity-80"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-background via-background/60 to-transparent" />
+          <div className="absolute bottom-0 left-0 right-0 p-5">
+            <h1 className="text-xl font-bold text-primary tracking-tight leading-tight">
+              🌙 Midnight Auto DM &amp; Networking Hub
+            </h1>
+            <p className="text-xs text-muted-foreground mt-1 leading-relaxed max-w-lg">
+              Welcome to the most powerful automated network engine on Telegram. Designed for seamless
+              mass direct messaging, rapid pending request approvals, and highly efficient message forwarding.
+            </p>
+          </div>
         </div>
 
-        <div className="grid gap-4 md:grid-cols-2">
+        {/* Account Info */}
+        <div className="grid grid-cols-2 gap-3">
           <Card className="p-4 border-primary/30 bg-primary/5">
-            <Label className="text-xs text-primary/70">USERNAME</Label>
-            <div className="text-lg mt-1">{auth.username || "N/A"}</div>
+            <Label className="text-xs text-primary/70 uppercase tracking-wider">Account</Label>
+            <div className="text-base font-mono mt-1 text-foreground">
+              👤 {auth.username ? `@${auth.username}` : auth.firstName ?? "N/A"}
+            </div>
           </Card>
           <Card className="p-4 border-primary/30 bg-primary/5">
-            <Label className="text-xs text-primary/70">NAME</Label>
-            <div className="text-lg mt-1">{auth.firstName || "N/A"}</div>
+            <Label className="text-xs text-primary/70 uppercase tracking-wider">ID</Label>
+            <div className="text-base font-mono mt-1 text-foreground">
+              🆔 {auth.phone ?? "N/A"}
+            </div>
           </Card>
-          <Card className="p-4 border-primary/30 bg-primary/5">
-            <Label className="text-xs text-primary/70">PHONE</Label>
-            <div className="text-lg mt-1">{auth.phone || "N/A"}</div>
-          </Card>
-          <Card className="p-4 border-primary/30 bg-primary/5">
-            <Label className="text-xs text-primary/70">ACCESS LEVEL</Label>
-            <div className="text-lg mt-1 text-primary">OPERATOR</div>
-          </Card>
+        </div>
+
+        {/* Action Buttons */}
+        <div className="grid grid-cols-2 gap-3">
+          <Button
+            className="h-12 bg-primary text-primary-foreground hover:bg-primary/90 font-mono text-sm"
+            onClick={() => navigate("/campaign")}
+          >
+            🚀 DM Blast
+          </Button>
+          <Button
+            variant="outline"
+            className="h-12 border-primary/40 text-primary hover:bg-primary/10 font-mono text-sm"
+            onClick={() => navigate("/history")}
+          >
+            📊 History
+          </Button>
         </div>
       </div>
     );
   }
 
+  // Not logged in — show login form below the banner
   const handleSendCode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!phone) return;
-    
     sendCode.mutate({ data: { phone } }, {
       onSuccess: (data) => {
         setPhoneCodeHash(data.phoneCodeHash);
         setStep("code");
-        toast({
-          title: "CODE DISPATCHED",
-          description: "Check your Telegram app for the auth code.",
-        });
+        toast({ title: "CODE DISPATCHED", description: "Check your Telegram app for the auth code." });
       },
       onError: (err) => {
-        toast({
-          variant: "destructive",
-          title: "ERROR",
-          description: err.error || "Failed to send code",
-        });
-      }
+        toast({ variant: "destructive", title: "ERROR", description: (err as { error?: string }).error ?? "Failed to send code" });
+      },
     });
   };
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!code) return;
-
-    verifyCode.mutate({
-      data: { phone, phoneCodeHash, code, password: password || undefined }
-    }, {
-      onSuccess: () => {
-        toast({
-          title: "CONNECTION ESTABLISHED",
-          description: "Auth successful. Reloading...",
-        });
-        window.location.reload();
-      },
-      onError: (err) => {
-        toast({
-          variant: "destructive",
-          title: "AUTH FAILURE",
-          description: err.error || "Failed to verify code",
-        });
+    verifyCode.mutate(
+      { data: { phone, phoneCodeHash, code, password: password || undefined } },
+      {
+        onSuccess: () => {
+          toast({ title: "CONNECTION ESTABLISHED", description: "Auth successful. Reloading..." });
+          window.location.reload();
+        },
+        onError: (err) => {
+          toast({ variant: "destructive", title: "AUTH FAILURE", description: (err as { error?: string }).error ?? "Failed to verify code" });
+        },
       }
-    });
+    );
   };
 
   return (
     <div className="space-y-6 max-w-md">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-primary mb-2">INITIALIZE CONNECTION</h1>
-        <p className="text-muted-foreground">Authenticate to access blast protocols.</p>
+      {/* Banner */}
+      <div className="relative rounded-lg overflow-hidden border border-border">
+        <img
+          src={welcomeBanner}
+          alt="Midnight Auto DM"
+          className="w-full h-44 object-cover object-top opacity-60"
+        />
+        <div className="absolute inset-0 bg-gradient-to-t from-background via-background/70 to-transparent" />
+        <div className="absolute bottom-0 left-0 right-0 p-4">
+          <h1 className="text-lg font-bold text-primary tracking-tight">
+            🌙 Midnight Auto DM &amp; Networking Hub
+          </h1>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            Authenticate to access blast protocols.
+          </p>
+        </div>
       </div>
 
       <Card className="p-6 border-border">
@@ -119,15 +149,13 @@ export default function AuthPage() {
                 onChange={(e) => setPhone(e.target.value)}
                 required
                 className="bg-background border-border focus-visible:ring-primary font-mono"
-                data-testid="input-phone"
               />
               <p className="text-xs text-muted-foreground">Include country code.</p>
             </div>
-            <Button 
-              type="submit" 
+            <Button
+              type="submit"
               className="w-full bg-primary text-primary-foreground hover:bg-primary/90"
               disabled={sendCode.isPending}
-              data-testid="button-send-code"
             >
               {sendCode.isPending ? "TRANSMITTING..." : "DISPATCH CODE"}
             </Button>
@@ -143,7 +171,6 @@ export default function AuthPage() {
                 onChange={(e) => setCode(e.target.value)}
                 required
                 className="bg-background border-border focus-visible:ring-primary font-mono tracking-widest"
-                data-testid="input-code"
               />
             </div>
             <div className="space-y-2">
@@ -154,12 +181,11 @@ export default function AuthPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="bg-background border-border focus-visible:ring-primary font-mono"
-                data-testid="input-password"
               />
             </div>
             <div className="flex gap-2">
-              <Button 
-                type="button" 
+              <Button
+                type="button"
                 variant="outline"
                 onClick={() => setStep("phone")}
                 disabled={verifyCode.isPending}
@@ -167,11 +193,10 @@ export default function AuthPage() {
               >
                 ABORT
               </Button>
-              <Button 
-                type="submit" 
+              <Button
+                type="submit"
                 className="w-2/3 bg-primary text-primary-foreground hover:bg-primary/90"
                 disabled={verifyCode.isPending}
-                data-testid="button-verify"
               >
                 {verifyCode.isPending ? "VERIFYING..." : "AUTHENTICATE"}
               </Button>
