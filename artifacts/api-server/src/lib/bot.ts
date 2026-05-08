@@ -42,26 +42,34 @@ function getSession(chatId: number): UserSession {
   return sessions.get(chatId)!;
 }
 
-function mainKeyboard(loggedIn: boolean): TelegramBot.InlineKeyboardMarkup {
-  const buttons: TelegramBot.InlineKeyboardButton[][] = [
-    [
-      { text: "🚀 DM Blast", callback_data: "action_campaign" },
-      { text: "📊 History", callback_data: "action_history" },
+function mainKeyboard(): TelegramBot.InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: "🎯 Set Target", callback_data: "action_set_target" },
+        { text: "✉️ Set DM Message", callback_data: "action_set_message" },
+      ],
+      [
+        { text: "⭐ Premium", callback_data: "action_premium" },
+        { text: "🚀 Start Campaign", callback_data: "action_campaign" },
+      ],
+      [
+        { text: "⏹️ Stop Campaign", callback_data: "action_stop" },
+        { text: "▶️ Resume Campaign", callback_data: "action_resume" },
+      ],
+      [
+        { text: "📊 Status", callback_data: "action_blaststatus" },
+        { text: "💎 My Plan", callback_data: "action_myplan" },
+      ],
+      [
+        { text: "🎁 Gift Code", callback_data: "action_giftcode" },
+        { text: "➕ Add Account", callback_data: "action_login" },
+      ],
+      [
+        { text: "📞 Support", callback_data: "action_support" },
+      ],
     ],
-  ];
-
-  if (loggedIn) {
-    buttons.push([
-      { text: "📋 Blast Status", callback_data: "action_blaststatus" },
-      { text: "🚪 Logout", callback_data: "action_logout" },
-    ]);
-  } else {
-    buttons.push([
-      { text: "🔐 Login to Account", callback_data: "action_login" },
-    ]);
-  }
-
-  return { inline_keyboard: buttons };
+  };
 }
 
 function buildWelcomeCaption(username: string, chatId: number): string {
@@ -99,7 +107,7 @@ export function startBot(): TelegramBot {
         : fromUser?.first_name ?? "User";
 
     const caption = buildWelcomeCaption(displayName, chatId);
-    const keyboard = mainKeyboard(getAuthStatus().loggedIn);
+    const keyboard = mainKeyboard();
 
     try {
       await bot.sendPhoto(chatId, WELCOME_IMAGE, {
@@ -187,6 +195,67 @@ export function startBot(): TelegramBot {
         chatId,
         `*Blast in progress:*\nSent: ${blastState.sent}/${blastState.total}\nFailed: ${blastState.failed}\nCurrent: ${blastState.currentUser ?? "..."}`
       );
+      return;
+    }
+
+    if (data === "action_set_target") {
+      const status = getAuthStatus();
+      if (!status.loggedIn) {
+        await send(chatId, "You need to log in first. Use ➕ Add Account or /login.");
+        return;
+      }
+      session.step = "waiting_channel";
+      await send(chatId, "Send the channel link or username (e.g. @mychannel or https://t.me/mychannel):");
+      return;
+    }
+
+    if (data === "action_set_message") {
+      const status = getAuthStatus();
+      if (!status.loggedIn) {
+        await send(chatId, "You need to log in first. Use ➕ Add Account or /login.");
+        return;
+      }
+      if (!session.channelLink) {
+        await send(chatId, "Please set a target channel first using 🎯 Set Target.");
+        return;
+      }
+      session.step = "waiting_message";
+      await send(chatId, `Channel: \`${session.channelLink}\`\n\nSend the message to blast to all join request members:`);
+      return;
+    }
+
+    if (data === "action_stop") {
+      if (!blastState.running) {
+        await send(chatId, "No blast is currently running.");
+        return;
+      }
+      blastState.running = false;
+      await send(chatId, "⏹️ Campaign stopped.");
+      return;
+    }
+
+    if (data === "action_resume") {
+      await send(chatId, "To resume, start a new campaign with 🚀 Start Campaign.");
+      return;
+    }
+
+    if (data === "action_premium") {
+      await send(chatId, "⭐ *Premium Features*\n\nUpgrade to unlock:\n• Unlimited blasts\n• Priority speed\n• Multiple accounts\n• Gift codes\n\nContact support for pricing.");
+      return;
+    }
+
+    if (data === "action_myplan") {
+      await send(chatId, "💎 *My Plan: Free Tier*\n\nYou are on the free plan.\nContact support to upgrade to Premium.");
+      return;
+    }
+
+    if (data === "action_giftcode") {
+      await send(chatId, "🎁 *Gift Code*\n\nSend your gift code to redeem Premium access.\n\nReply with your code:");
+      return;
+    }
+
+    if (data === "action_support") {
+      await send(chatId, "📞 *Support*\n\nFor help, feature requests, or account issues, reach out to our team.\n\nContact: @MidnightSupport");
       return;
     }
   });

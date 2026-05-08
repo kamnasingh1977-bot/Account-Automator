@@ -65,19 +65,49 @@ export default function AuthPage() {
         </div>
 
         {/* Action Buttons */}
-        <div className="grid grid-cols-2 gap-3">
-          <Button
-            className="h-12 bg-primary text-primary-foreground hover:bg-primary/90 font-mono text-sm"
-            onClick={() => navigate("/campaign")}
-          >
-            🚀 DM Blast
-          </Button>
-          <Button
-            variant="outline"
-            className="h-12 border-primary/40 text-primary hover:bg-primary/10 font-mono text-sm"
-            onClick={() => navigate("/history")}
-          >
-            📊 History
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2" onClick={() => navigate("/campaign")}>
+              🎯 Set Target
+            </Button>
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2" onClick={() => navigate("/campaign")}>
+              ✉️ Set DM Message
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2">
+              ⭐ Premium
+            </Button>
+            <Button className="h-11 bg-primary text-primary-foreground hover:bg-primary/90 font-sans text-sm justify-start px-4 gap-2" onClick={() => navigate("/campaign")}>
+              🚀 Start Campaign
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-destructive/10 hover:text-destructive hover:border-destructive/50 font-sans text-sm justify-start px-4 gap-2">
+              ⏹️ Stop Campaign
+            </Button>
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2">
+              ▶️ Resume Campaign
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2" onClick={() => navigate("/history")}>
+              📊 Status
+            </Button>
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2">
+              💎 My Plan
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2">
+              🎁 Gift Code
+            </Button>
+            <Button variant="outline" className="h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-start px-4 gap-2">
+              ➕ Add Account
+            </Button>
+          </div>
+          <Button variant="outline" className="w-full h-11 border-border text-foreground hover:bg-primary/10 hover:text-primary hover:border-primary/50 font-sans text-sm justify-center gap-2">
+            📞 Support
           </Button>
         </div>
       </div>
