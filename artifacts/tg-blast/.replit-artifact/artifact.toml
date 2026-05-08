@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "TG Blast"
+version = "1.0.0"
+id = "artifacts/tg-blast"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 25678
+
+[services.development]
+run = "pnpm --filter @workspace/tg-blast run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/tg-blast", "run", "build" ]
+publicDir = "artifacts/tg-blast/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "25678"
+BASE_PATH = "/"
