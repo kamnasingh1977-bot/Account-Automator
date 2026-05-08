@@ -16,12 +16,16 @@ interface SessionState {
   pendingPhone: string | null;
 }
 
-interface BlastState {
+export interface BlastState {
   running: boolean;
   total: number;
   sent: number;
   failed: number;
   currentUser: string | null;
+  channelLink: string | null;
+  message: string | null;
+  members: JoinRequestMember[];
+  currentIndex: number;
 }
 
 const state: SessionState = {
@@ -41,6 +45,10 @@ export const blastState: BlastState = {
   sent: 0,
   failed: 0,
   currentUser: null,
+  channelLink: null,
+  message: null,
+  members: [],
+  currentIndex: 0,
 };
 
 async function getClient(): Promise<TelegramClient> {
@@ -194,8 +202,54 @@ export async function getJoinRequests(channelLink: string): Promise<JoinRequestM
     throw err;
   }
 
-  void computeCheck; // suppress unused import
+  void computeCheck;
   return results;
+}
+
+async function runBlastFrom(
+  startIndex: number,
+  delayMs: number,
+  onComplete?: (sent: number, failed: number) => void
+): Promise<void> {
+  if (!state.loggedIn || !state.client) throw new Error("NOT_LOGGED_IN");
+  const client = state.client;
+  const { Api } = await import("telegram");
+  const { message, members } = blastState;
+
+  for (let i = startIndex; i < members.length; i++) {
+    if (!blastState.running) {
+      // stopped externally
+      blastState.currentIndex = i;
+      logger.info({ at: i }, "Blast paused");
+      return;
+    }
+
+    blastState.currentIndex = i;
+    const member = members[i];
+    blastState.currentUser = member.username ?? member.firstName ?? member.userId;
+
+    try {
+      await client.invoke(
+        new Api.messages.SendMessage({
+          peer: BigInt(member.userId),
+          message: message ?? "",
+          randomId: BigInt(Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)),
+        })
+      );
+      blastState.sent++;
+      logger.info({ userId: member.userId }, "Message sent");
+    } catch (err) {
+      blastState.failed++;
+      logger.warn({ err, userId: member.userId }, "Failed to send message");
+    }
+
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+
+  blastState.running = false;
+  blastState.currentUser = null;
+  logger.info({ sent: blastState.sent, failed: blastState.failed }, "Blast complete");
+  if (onComplete) onComplete(blastState.sent, blastState.failed);
 }
 
 export async function startBlast(
@@ -205,55 +259,45 @@ export async function startBlast(
   delayMs = 1500,
   onComplete?: (sent: number, failed: number) => void
 ): Promise<void> {
-  if (!state.loggedIn || !state.client) {
-    throw new Error("NOT_LOGGED_IN");
-  }
-  if (blastState.running) {
-    throw new Error("BLAST_ALREADY_RUNNING");
-  }
-
-  const client = state.client;
-  const { Api } = await import("telegram");
+  if (!state.loggedIn || !state.client) throw new Error("NOT_LOGGED_IN");
+  if (blastState.running) throw new Error("BLAST_ALREADY_RUNNING");
 
   blastState.running = true;
   blastState.total = members.length;
   blastState.sent = 0;
   blastState.failed = 0;
   blastState.currentUser = null;
+  blastState.currentIndex = 0;
+  blastState.channelLink = channelLink;
+  blastState.message = message;
+  blastState.members = members;
 
   logger.info({ total: members.length, channelLink }, "Blast started");
 
-  const run = async () => {
-    for (const member of members) {
-      blastState.currentUser = member.username ?? member.firstName ?? member.userId;
-      try {
-        await client.invoke(
-          new Api.messages.SendMessage({
-            peer: BigInt(member.userId),
-            message,
-            randomId: BigInt(Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)),
-          })
-        );
-        blastState.sent++;
-        logger.info({ userId: member.userId }, "Message sent");
-      } catch (err) {
-        blastState.failed++;
-        logger.warn({ err, userId: member.userId }, "Failed to send message");
-      }
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
-
-    blastState.running = false;
-    blastState.currentUser = null;
-    logger.info({ sent: blastState.sent, failed: blastState.failed }, "Blast complete");
-    if (onComplete) {
-      onComplete(blastState.sent, blastState.failed);
-    }
-  };
-
-  // fire and forget
-  run().catch((err) => {
+  runBlastFrom(0, delayMs, onComplete).catch((err) => {
     logger.error({ err }, "Blast run error");
     blastState.running = false;
   });
+}
+
+export async function resumeBlast(
+  delayMs = 1500,
+  onComplete?: (sent: number, failed: number) => void
+): Promise<void> {
+  if (!state.loggedIn || !state.client) throw new Error("NOT_LOGGED_IN");
+  if (blastState.running) throw new Error("BLAST_ALREADY_RUNNING");
+  if (blastState.members.length === 0) throw new Error("NO_BLAST_TO_RESUME");
+
+  blastState.running = true;
+  logger.info({ from: blastState.currentIndex }, "Blast resumed");
+
+  runBlastFrom(blastState.currentIndex, delayMs, onComplete).catch((err) => {
+    logger.error({ err }, "Blast resume error");
+    blastState.running = false;
+  });
+}
+
+export function stopBlast(): void {
+  blastState.running = false;
+  logger.info({ at: blastState.currentIndex }, "Blast stop requested");
 }
