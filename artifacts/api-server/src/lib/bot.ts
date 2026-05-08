@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import TelegramBot from "node-telegram-bot-api";
+import { eq } from "drizzle-orm";
 import { logger } from "./logger";
 import {
   sendCode,
@@ -13,9 +14,14 @@ import {
   stopBlast,
   blastState,
 } from "./telegram-service";
-import { db, campaignsTable } from "@workspace/db";
+import { db, campaignsTable, userPlansTable, giftCodesTable } from "@workspace/db";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
+const SUPPORT_CHAT_ID = 5260253836;
+const SUPPORT_USERNAME = "SHUBHxSELLER";
+
+// Admin IDs who can run /gencode  — add more as needed
+const ADMIN_IDS: number[] = [SUPPORT_CHAT_ID];
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE_ROOT = path.resolve(__dirname, "..", "..", "..", "..");
@@ -26,7 +32,7 @@ const WELCOME_IMAGE = path.join(
 );
 
 // ─── Premium Plans ────────────────────────────────────────────────────────────
-// Edit the values below to match your actual plans, UPI ID, and QR image paths.
+// Replace upiId and qrPath with your actual details before going live.
 const PLANS = [
   {
     id: "basic",
@@ -34,9 +40,9 @@ const PLANS = [
     name: "Basic",
     price: "₹199 / month",
     features: "• 500 DMs per day\n• 1 account\n• Standard speed",
-    upiId: "yourname@upi",          // ← replace with your UPI ID
+    upiId: "yourname@upi",
     amount: "199",
-    qrPath: null as string | null,  // ← set to absolute path of QR image if you have one
+    qrPath: null as string | null,
   },
   {
     id: "pro",
@@ -60,6 +66,41 @@ const PLANS = [
   },
 ];
 
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function randomCode(len = 10): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+}
+
+function formatPlanRow(row: { plan: string; expiresAt: Date | null; activatedAt: Date } | null): string {
+  if (!row || row.plan === "free") {
+    return "📦 *Plan: Free*\n\nTap ⭐ Premium to upgrade your account.";
+  }
+  const planLabel = PLANS.find((p) => p.id === row.plan)?.label ?? row.plan;
+  if (!row.expiresAt) {
+    return `✨ *Plan: ${planLabel}*\n\n♾️ Duration: Unlimited\n📅 Activated: ${row.activatedAt.toLocaleDateString()}`;
+  }
+  const now = Date.now();
+  const exp = row.expiresAt.getTime();
+  const daysLeft = Math.max(0, Math.ceil((exp - now) / 86_400_000));
+  const expired = exp < now;
+  return (
+    `${expired ? "❌" : "✨"} *Plan: ${planLabel}*\n\n` +
+    `📅 Activated: ${row.activatedAt.toLocaleDateString()}\n` +
+    `⏳ Expires: ${row.expiresAt.toLocaleDateString()}\n` +
+    `${expired ? "🚫 *EXPIRED* — tap ⭐ Premium to renew" : `🗓️ Days left: *${daysLeft}*`}`
+  );
+}
+
+function durationLabel(days: number | null): string {
+  if (days === null) return "Unlimited";
+  if (days === 1) return "1 Day";
+  if (days === 3) return "3 Days";
+  if (days === 7) return "7 Days";
+  if (days === 30) return "1 Month";
+  return `${days} Days`;
+}
+
 // ─── Session ──────────────────────────────────────────────────────────────────
 interface UserSession {
   step:
@@ -69,6 +110,7 @@ interface UserSession {
     | "waiting_2fa"
     | "waiting_channel"
     | "waiting_dm_message"
+    | "waiting_gift_code"
     | "logged_in";
   phone?: string;
   phoneCodeHash?: string;
@@ -77,7 +119,6 @@ interface UserSession {
 }
 
 const sessions: Map<number, UserSession> = new Map();
-
 function getSession(chatId: number): UserSession {
   if (!sessions.has(chatId)) sessions.set(chatId, { step: "idle" });
   return sessions.get(chatId)!;
@@ -116,7 +157,23 @@ function premiumKeyboard(): TelegramBot.InlineKeyboardMarkup {
   return {
     inline_keyboard: [
       ...PLANS.map((p) => [{ text: p.label, callback_data: `plan_${p.id}` }]),
-      [{ text: "⬅️ Back", callback_data: "action_back" }],
+      [{ text: "⬅️ Back to Menu", callback_data: "action_back" }],
+    ],
+  };
+}
+
+function gencodeKeyboard(): TelegramBot.InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: "1 Day", callback_data: "gencode_1" },
+        { text: "3 Days", callback_data: "gencode_3" },
+        { text: "7 Days", callback_data: "gencode_7" },
+      ],
+      [
+        { text: "1 Month", callback_data: "gencode_30" },
+        { text: "♾️ Unlimited", callback_data: "gencode_0" },
+      ],
     ],
   };
 }
@@ -144,7 +201,7 @@ export function startBot(): TelegramBot {
   const send = (chatId: number, text: string, extra?: TelegramBot.SendMessageOptions) =>
     bot.sendMessage(chatId, text, { parse_mode: "Markdown", ...extra });
 
-  // /start
+  // ─── /start ────────────────────────────────────────────────────────────────
   bot.onText(/\/start/, async (msg) => {
     const chatId = msg.chat.id;
     const session = getSession(chatId);
@@ -169,263 +226,21 @@ export function startBot(): TelegramBot {
     }
   });
 
-  // ─── Inline button callbacks ────────────────────────────────────────────────
-  bot.on("callback_query", async (query) => {
-    const chatId = query.message?.chat.id;
-    if (!chatId) return;
-    await bot.answerCallbackQuery(query.id);
-
-    const session = getSession(chatId);
-    const data = query.data ?? "";
-
-    // ── Back to main menu ──
-    if (data === "action_back") {
-      session.step = "idle";
-      await send(chatId, "🏠 *Main Menu*", { reply_markup: mainKeyboard() });
+  // ─── Admin: /gencode ────────────────────────────────────────────────────────
+  bot.onText(/\/gencode/, async (msg) => {
+    const chatId = msg.chat.id;
+    if (!ADMIN_IDS.includes(chatId)) {
+      await send(chatId, "❌ You are not authorised to use this command.");
       return;
     }
-
-    // ── Add Account / Login ──
-    if (data === "action_login") {
-      const status = getAuthStatus();
-      if (status.loggedIn) {
-        await send(chatId, `✅ Already logged in as *${status.firstName ?? status.username}* (${status.phone}).`);
-        return;
-      }
-      session.step = "waiting_phone";
-      await send(chatId, "📱 Send your phone number in international format:\n_(e.g. +91 9876543210)_");
-      return;
-    }
-
-    // ── Set Target ──
-    if (data === "action_set_target") {
-      const status = getAuthStatus();
-      if (!status.loggedIn) {
-        await send(chatId, "❌ You must log in first. Tap ➕ Add Account.");
-        return;
-      }
-      session.step = "waiting_channel";
-      await send(
-        chatId,
-        `🎯 *Set Target Channel*\n\nSend the channel link or username:\n_(e.g. @mychannel or https://t.me/mychannel)_\n\n` +
-        (session.channelLink ? `Current target: \`${session.channelLink}\`` : "No target set yet.")
-      );
-      return;
-    }
-
-    // ── Set DM Message ──
-    if (data === "action_set_message") {
-      const status = getAuthStatus();
-      if (!status.loggedIn) {
-        await send(chatId, "❌ You must log in first. Tap ➕ Add Account.");
-        return;
-      }
-      session.step = "waiting_dm_message";
-      await send(
-        chatId,
-        `✉️ *Set DM Message*\n\nType the message that will be sent to each join-request member:\n\n` +
-        (session.dmMessage ? `Current message:\n_"${session.dmMessage}"_` : "No message set yet.")
-      );
-      return;
-    }
-
-    // ── Start Campaign ──
-    if (data === "action_campaign") {
-      const status = getAuthStatus();
-      if (!status.loggedIn) {
-        await send(chatId, "❌ You must log in first. Tap ➕ Add Account.");
-        return;
-      }
-      if (!session.channelLink) {
-        await send(chatId, "❌ No target set. Tap 🎯 Set Target first.");
-        return;
-      }
-      if (!session.dmMessage) {
-        await send(chatId, "❌ No message set. Tap ✉️ Set DM Message first.");
-        return;
-      }
-      if (blastState.running) {
-        await send(chatId, `⚡ A campaign is already running.\nSent: ${blastState.sent} | Failed: ${blastState.failed} | Remaining: ${blastState.total - blastState.sent - blastState.failed}`);
-        return;
-      }
-
-      await send(chatId, `🔍 Fetching join requests for \`${session.channelLink}\`...`);
-
-      let members: Awaited<ReturnType<typeof getJoinRequests>>;
-      try {
-        members = await getJoinRequests(session.channelLink);
-      } catch (err: unknown) {
-        const e = err as { message?: string };
-        await send(chatId, `❌ Failed to fetch join requests: ${e.message ?? "Unknown error"}`);
-        return;
-      }
-
-      if (members.length === 0) {
-        await send(chatId, "📭 No join requests found for that channel.");
-        return;
-      }
-
-      await send(
-        chatId,
-        `✅ Found *${members.length}* join requests.\n🚀 Starting DM blast...\n\nUse 📊 Status to check progress or ⏹️ Stop Campaign to halt.`
-      );
-
-      const channelLink = session.channelLink;
-      const message = session.dmMessage;
-
-      await startBlast(channelLink, message, members, 1500, async (sent, failed) => {
-        try {
-          await db.insert(campaignsTable).values({ channelLink, message, totalSent: sent, totalFailed: failed });
-          bot
-            .sendMessage(
-              chatId,
-              `🎉 *Campaign Complete!*\n\n✅ Sent: *${sent}*\n❌ Failed: *${failed}*\n👥 Total: *${members.length}*`,
-              { parse_mode: "Markdown", reply_markup: mainKeyboard() }
-            )
-            .catch(() => {});
-        } catch (dbErr) {
-          logger.error({ dbErr }, "Failed to save campaign");
-        }
-      });
-      return;
-    }
-
-    // ── Stop Campaign ──
-    if (data === "action_stop") {
-      if (!blastState.running) {
-        await send(chatId, "⚠️ No campaign is currently running.");
-        return;
-      }
-      stopBlast();
-      await send(
-        chatId,
-        `⏹️ *Campaign Stopped*\n\nProgress saved:\n✅ Sent: ${blastState.sent}\n❌ Failed: ${blastState.failed}\n⏳ Remaining: ${blastState.total - blastState.sent - blastState.failed}\n\nTap ▶️ Resume Campaign to continue.`
-      );
-      return;
-    }
-
-    // ── Resume Campaign ──
-    if (data === "action_resume") {
-      if (blastState.running) {
-        await send(chatId, "⚡ Campaign is already running.");
-        return;
-      }
-      if (blastState.members.length === 0) {
-        await send(chatId, "❌ Nothing to resume. Start a new campaign with 🚀 Start Campaign.");
-        return;
-      }
-      const remaining = blastState.total - blastState.sent - blastState.failed;
-      if (remaining <= 0) {
-        await send(chatId, "✅ Campaign already completed. Start a new one with 🚀 Start Campaign.");
-        return;
-      }
-
-      await send(chatId, `▶️ *Resuming Campaign*\n\nContinuing from where we left off...\n⏳ Remaining: ${remaining}`);
-
-      const channelLink = blastState.channelLink ?? "unknown";
-      const message = blastState.message ?? "";
-
-      await resumeBlast(1500, async (sent, failed) => {
-        try {
-          await db.insert(campaignsTable).values({ channelLink, message, totalSent: sent, totalFailed: failed });
-          bot
-            .sendMessage(
-              chatId,
-              `🎉 *Campaign Complete!*\n\n✅ Sent: *${sent}*\n❌ Failed: *${failed}*\n👥 Total: *${blastState.total}*`,
-              { parse_mode: "Markdown", reply_markup: mainKeyboard() }
-            )
-            .catch(() => {});
-        } catch (dbErr) {
-          logger.error({ dbErr }, "Failed to save campaign");
-        }
-      });
-      return;
-    }
-
-    // ── Status ──
-    if (data === "action_blaststatus") {
-      const remaining = blastState.total - blastState.sent - blastState.failed;
-      const pct = blastState.total > 0 ? Math.round((blastState.sent / blastState.total) * 100) : 0;
-      const bar = "█".repeat(Math.floor(pct / 10)) + "░".repeat(10 - Math.floor(pct / 10));
-
-      if (blastState.total === 0) {
-        await send(chatId, "📊 *Status*\n\nNo campaign has been run yet.");
-        return;
-      }
-
-      await send(
-        chatId,
-        `📊 *Campaign Status*\n\n` +
-        `🎯 Channel: \`${blastState.channelLink ?? "—"}\`\n\n` +
-        `[${bar}] ${pct}%\n\n` +
-        `✅ Sent: *${blastState.sent}*\n` +
-        `❌ Failed: *${blastState.failed}*\n` +
-        `⏳ Remaining: *${remaining}*\n` +
-        `👥 Total: *${blastState.total}*\n\n` +
-        `${blastState.running ? `⚡ *Running* — Current: ${blastState.currentUser ?? "..."}` : remaining > 0 ? "⏸️ *Paused* — Tap ▶️ Resume Campaign" : "🏁 *Completed*"}`
-      );
-      return;
-    }
-
-    // ── Premium ──
-    if (data === "action_premium") {
-      await send(
-        chatId,
-        `⭐ *Premium Plans*\n\nChoose a plan to see details and payment info:`,
-        { reply_markup: premiumKeyboard() }
-      );
-      return;
-    }
-
-    // ── Individual Plan Details ──
-    for (const plan of PLANS) {
-      if (data === `plan_${plan.id}`) {
-        const text =
-          `${plan.label}\n\n` +
-          `*Features:*\n${plan.features}\n\n` +
-          `*Payment:*\n` +
-          `💳 UPI ID: \`${plan.upiId}\`\n` +
-          `💰 Amount: *${plan.amount}*\n\n` +
-          `After payment, send the screenshot to 📞 Support for activation.`;
-
-        if (plan.qrPath) {
-          try {
-            await bot.sendPhoto(chatId, plan.qrPath, {
-              caption: text,
-              parse_mode: "Markdown",
-              reply_markup: premiumKeyboard(),
-            });
-            return;
-          } catch {
-            // fall through to text
-          }
-        }
-
-        await send(chatId, text, { reply_markup: premiumKeyboard() });
-        return;
-      }
-    }
-
-    // ── My Plan ──
-    if (data === "action_myplan") {
-      await send(chatId, "💎 *My Plan: Free Tier*\n\nYou are on the free plan.\nTap ⭐ Premium to upgrade.");
-      return;
-    }
-
-    // ── Gift Code ──
-    if (data === "action_giftcode") {
-      await send(chatId, "🎁 *Gift Code*\n\nType and send your gift code to redeem Premium access:");
-      return;
-    }
-
-    // ── Support ──
-    if (data === "action_support") {
-      await send(chatId, "📞 *Support*\n\nFor help, payment issues, or feature requests, reach out to our team.\n\nDM: @MidnightSupport");
-      return;
-    }
+    await send(
+      chatId,
+      "🎟️ *Generate Gift Code*\n\nSelect the duration for this code:",
+      { reply_markup: gencodeKeyboard() }
+    );
   });
 
-  // ─── Text message handler ────────────────────────────────────────────────────
+  // ─── /login, /logout, /status, /campaign, /history ─────────────────────────
   bot.onText(/\/login/, async (msg) => {
     const chatId = msg.chat.id;
     const session = getSession(chatId);
@@ -465,7 +280,7 @@ export function startBot(): TelegramBot {
       return;
     }
     session.step = "waiting_channel";
-    await send(chatId, "🎯 Send the channel link or username (e.g. @mychannel or https://t.me/mychannel):");
+    await send(chatId, "🎯 Send the channel link or username (e.g. @mychannel):");
   });
 
   bot.onText(/\/history/, async (msg) => {
@@ -487,6 +302,296 @@ export function startBot(): TelegramBot {
     await send(chatId, `📋 *Recent Campaigns:*\n\n${lines.join("\n\n")}`);
   });
 
+  // ─── Inline button callbacks ────────────────────────────────────────────────
+  bot.on("callback_query", async (query) => {
+    const chatId = query.message?.chat.id;
+    if (!chatId) return;
+    await bot.answerCallbackQuery(query.id);
+
+    const session = getSession(chatId);
+    const data = query.data ?? "";
+
+    // ── Admin: generate gift code by duration ──
+    if (data.startsWith("gencode_")) {
+      if (!ADMIN_IDS.includes(chatId)) return;
+      const raw = data.replace("gencode_", "");
+      const durationDays = raw === "0" ? null : parseInt(raw, 10);
+      const code = randomCode();
+
+      await db.insert(giftCodesTable).values({ code, durationDays, planName: "premium" });
+
+      await send(
+        chatId,
+        `✅ *Gift Code Generated!*\n\n` +
+        `🎟️ Code: \`${code}\`\n` +
+        `⏳ Duration: *${durationLabel(durationDays)}*\n\n` +
+        `Share this with the user. They tap 🎁 Gift Code and enter it.`,
+        { reply_markup: gencodeKeyboard() }
+      );
+      return;
+    }
+
+    // ── Back to main menu ──
+    if (data === "action_back") {
+      session.step = "idle";
+      await send(chatId, "🏠 *Main Menu*", { reply_markup: mainKeyboard() });
+      return;
+    }
+
+    // ── Add Account ──
+    if (data === "action_login") {
+      const status = getAuthStatus();
+      if (status.loggedIn) {
+        await send(chatId, `✅ Already logged in as *${status.firstName ?? status.username}* (${status.phone}).`);
+        return;
+      }
+      session.step = "waiting_phone";
+      await send(chatId, "📱 *Add Account*\n\nSend your Telegram phone number:\n_(e.g. +91 9876543210)_");
+      return;
+    }
+
+    // ── Set Target ──
+    if (data === "action_set_target") {
+      if (!getAuthStatus().loggedIn) {
+        await send(chatId, "❌ Log in first. Tap ➕ Add Account.");
+        return;
+      }
+      session.step = "waiting_channel";
+      await send(
+        chatId,
+        `🎯 *Set Target Channel*\n\nSend the channel link or username:\n_(e.g. @mychannel or https://t.me/mychannel)_\n\n` +
+        (session.channelLink ? `📌 Current: \`${session.channelLink}\`` : "No target set yet.")
+      );
+      return;
+    }
+
+    // ── Set DM Message ──
+    if (data === "action_set_message") {
+      if (!getAuthStatus().loggedIn) {
+        await send(chatId, "❌ Log in first. Tap ➕ Add Account.");
+        return;
+      }
+      session.step = "waiting_dm_message";
+      await send(
+        chatId,
+        `✉️ *Set DM Message*\n\nType the message that will be sent to each join-request member:\n\n` +
+        (session.dmMessage ? `📌 Current:\n_"${session.dmMessage}"_` : "No message set yet.")
+      );
+      return;
+    }
+
+    // ── Start Campaign ──
+    if (data === "action_campaign") {
+      const status = getAuthStatus();
+      if (!status.loggedIn) {
+        await send(chatId, "❌ Log in first. Tap ➕ Add Account.");
+        return;
+      }
+      if (!session.channelLink) {
+        await send(chatId, "❌ No target set. Tap 🎯 Set Target first.");
+        return;
+      }
+      if (!session.dmMessage) {
+        await send(chatId, "❌ No message set. Tap ✉️ Set DM Message first.");
+        return;
+      }
+      if (blastState.running) {
+        const rem = blastState.total - blastState.sent - blastState.failed;
+        await send(chatId, `⚡ Campaign already running.\n✅ Sent: ${blastState.sent} | ❌ Failed: ${blastState.failed} | ⏳ Remaining: ${rem}`);
+        return;
+      }
+
+      await send(chatId, `🔍 Fetching join requests for \`${session.channelLink}\`...`);
+
+      let members: Awaited<ReturnType<typeof getJoinRequests>>;
+      try {
+        members = await getJoinRequests(session.channelLink);
+      } catch (err: unknown) {
+        const e = err as { message?: string };
+        await send(chatId, `❌ Failed: ${e.message ?? "Unknown error"}`);
+        return;
+      }
+
+      if (members.length === 0) {
+        await send(chatId, "📭 No join requests found for that channel.");
+        return;
+      }
+
+      await send(chatId, `✅ Found *${members.length}* join requests.\n🚀 Starting DM blast...\n\nTap 📊 Status to monitor or ⏹️ Stop Campaign to halt.`);
+
+      const channelLink = session.channelLink;
+      const message = session.dmMessage;
+
+      await startBlast(channelLink, message, members, 1500, async (sent, failed) => {
+        try {
+          await db.insert(campaignsTable).values({ channelLink, message, totalSent: sent, totalFailed: failed });
+          bot
+            .sendMessage(chatId, `🎉 *Campaign Complete!*\n\n✅ Sent: *${sent}*\n❌ Failed: *${failed}*\n👥 Total: *${members.length}*`, {
+              parse_mode: "Markdown",
+              reply_markup: mainKeyboard(),
+            })
+            .catch(() => {});
+        } catch (dbErr) {
+          logger.error({ dbErr }, "Failed to save campaign");
+        }
+      });
+      return;
+    }
+
+    // ── Stop Campaign ──
+    if (data === "action_stop") {
+      if (!blastState.running) {
+        await send(chatId, "⚠️ No campaign is currently running.");
+        return;
+      }
+      stopBlast();
+      await send(
+        chatId,
+        `⏹️ *Campaign Stopped*\n\nProgress saved:\n✅ Sent: ${blastState.sent}\n❌ Failed: ${blastState.failed}\n⏳ Remaining: ${blastState.total - blastState.sent - blastState.failed}\n\nTap ▶️ Resume Campaign to continue.`
+      );
+      return;
+    }
+
+    // ── Resume Campaign ──
+    if (data === "action_resume") {
+      if (blastState.running) {
+        await send(chatId, "⚡ Campaign is already running.");
+        return;
+      }
+      if (blastState.members.length === 0) {
+        await send(chatId, "❌ Nothing to resume. Start a new campaign with 🚀 Start Campaign.");
+        return;
+      }
+      const remaining = blastState.total - blastState.sent - blastState.failed;
+      if (remaining <= 0) {
+        await send(chatId, "✅ Campaign already completed. Start a new one.");
+        return;
+      }
+
+      await send(chatId, `▶️ *Resuming Campaign*\n\nContinuing from where we left off...\n⏳ Remaining: ${remaining}`);
+
+      const channelLink = blastState.channelLink ?? "unknown";
+      const message = blastState.message ?? "";
+
+      await resumeBlast(1500, async (sent, failed) => {
+        try {
+          await db.insert(campaignsTable).values({ channelLink, message, totalSent: sent, totalFailed: failed });
+          bot
+            .sendMessage(chatId, `🎉 *Campaign Complete!*\n\n✅ Sent: *${sent}*\n❌ Failed: *${failed}*\n👥 Total: *${blastState.total}*`, {
+              parse_mode: "Markdown",
+              reply_markup: mainKeyboard(),
+            })
+            .catch(() => {});
+        } catch (dbErr) {
+          logger.error({ dbErr }, "Failed to save campaign");
+        }
+      });
+      return;
+    }
+
+    // ── Status ──
+    if (data === "action_blaststatus") {
+      const remaining = blastState.total - blastState.sent - blastState.failed;
+      const pct = blastState.total > 0 ? Math.round((blastState.sent / blastState.total) * 100) : 0;
+      const bar = "█".repeat(Math.floor(pct / 10)) + "░".repeat(10 - Math.floor(pct / 10));
+
+      if (blastState.total === 0) {
+        await send(chatId, "📊 *Status*\n\nNo campaign has been run yet.\nSet a target and message, then tap 🚀 Start Campaign.");
+        return;
+      }
+
+      await send(
+        chatId,
+        `📊 *Campaign Status*\n\n` +
+        `🎯 Target: \`${blastState.channelLink ?? "—"}\`\n\n` +
+        `[${bar}] ${pct}%\n\n` +
+        `✅ Sent: *${blastState.sent}*\n` +
+        `❌ Failed: *${blastState.failed}*\n` +
+        `⏳ Remaining: *${remaining}*\n` +
+        `👥 Total: *${blastState.total}*\n\n` +
+        (blastState.running
+          ? `⚡ *Running* — now: @${blastState.currentUser ?? "..."}`
+          : remaining > 0
+          ? "⏸️ *Paused* — tap ▶️ Resume Campaign"
+          : "🏁 *Completed*")
+      );
+      return;
+    }
+
+    // ── Premium ──
+    if (data === "action_premium") {
+      await send(chatId, `⭐ *Premium Plans*\n\nChoose a plan to see details and payment info:`, {
+        reply_markup: premiumKeyboard(),
+      });
+      return;
+    }
+
+    // ── Individual Plan Details ──
+    for (const plan of PLANS) {
+      if (data === `plan_${plan.id}`) {
+        const details =
+          `${plan.label}\n\n` +
+          `*Features:*\n${plan.features}\n\n` +
+          `*Payment Details:*\n` +
+          `💳 UPI ID: \`${plan.upiId}\`\n` +
+          `💰 Amount: *${plan.amount} INR*\n\n` +
+          `After payment, send the screenshot to 📞 Support to get your gift code activated.`;
+
+        if (plan.qrPath) {
+          try {
+            await bot.sendPhoto(chatId, plan.qrPath, {
+              caption: details,
+              parse_mode: "Markdown",
+              reply_markup: premiumKeyboard(),
+            });
+            return;
+          } catch {
+            // fall through to text
+          }
+        }
+
+        await send(chatId, details, { reply_markup: premiumKeyboard() });
+        return;
+      }
+    }
+
+    // ── My Plan ──
+    if (data === "action_myplan") {
+      const rows = await db.select().from(userPlansTable).where(eq(userPlansTable.chatId, chatId));
+      const row = rows[0] ?? null;
+      await send(chatId, `💎 *My Plan*\n\n${formatPlanRow(row)}`);
+      return;
+    }
+
+    // ── Gift Code ──
+    if (data === "action_giftcode") {
+      session.step = "waiting_gift_code";
+      await send(
+        chatId,
+        `🎁 *Redeem Gift Code*\n\nSend your gift code below to activate Premium access:\n_(Codes are case-sensitive, exactly as given)_`
+      );
+      return;
+    }
+
+    // ── Support ──
+    if (data === "action_support") {
+      await send(
+        chatId,
+        `📞 *Support*\n\nFor help with payments, plan activation, or any issues — contact us directly:`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: "💬 Chat with Support", url: `https://t.me/${SUPPORT_USERNAME}` }],
+              [{ text: "⬅️ Back to Menu", callback_data: "action_back" }],
+            ],
+          },
+        }
+      );
+      return;
+    }
+  });
+
+  // ─── Text message handler ────────────────────────────────────────────────────
   bot.on("message", async (msg) => {
     const chatId = msg.chat.id;
     const text = msg.text ?? "";
@@ -494,22 +599,23 @@ export function startBot(): TelegramBot {
 
     const session = getSession(chatId);
 
-    // ── Login flow ──
+    // ── Login: phone ──
     if (session.step === "waiting_phone") {
       session.phone = text.trim();
       session.step = "waiting_otp";
       try {
         const hash = await sendCode(session.phone);
         session.phoneCodeHash = hash;
-        await send(chatId, "✅ OTP sent! Please enter the code you received:");
+        await send(chatId, "✅ OTP sent! Enter the code you received in Telegram:");
       } catch (err: unknown) {
         const e = err as { message?: string };
         session.step = "idle";
-        await send(chatId, `❌ Error sending code: ${e.message ?? "Unknown error"}`);
+        await send(chatId, `❌ Error: ${e.message ?? "Unknown error"}`);
       }
       return;
     }
 
+    // ── Login: OTP ──
     if (session.step === "waiting_otp") {
       try {
         await verifyCode(session.phone!, session.phoneCodeHash!, text.trim());
@@ -517,14 +623,14 @@ export function startBot(): TelegramBot {
         const status = getAuthStatus();
         await send(
           chatId,
-          `🎉 Logged in as *${status.firstName ?? status.username}*!\n\nUse 🎯 Set Target to begin.`,
+          `🎉 Logged in as *${status.firstName ?? status.username}*!\n\nTap 🎯 Set Target to begin.`,
           { reply_markup: mainKeyboard() }
         );
       } catch (err: unknown) {
         const e = err as { message?: string };
         if (e.message === "2FA_REQUIRED") {
           session.step = "waiting_2fa";
-          await send(chatId, "🔐 2FA enabled. Enter your password:");
+          await send(chatId, "🔐 2FA is enabled. Enter your Telegram password:");
         } else {
           session.step = "idle";
           await send(chatId, `❌ Login failed: ${e.message ?? "Invalid code"}`);
@@ -533,6 +639,7 @@ export function startBot(): TelegramBot {
       return;
     }
 
+    // ── Login: 2FA ──
     if (session.step === "waiting_2fa") {
       try {
         await verifyCode(session.phone!, session.phoneCodeHash!, "", text.trim());
@@ -540,7 +647,7 @@ export function startBot(): TelegramBot {
         const status = getAuthStatus();
         await send(
           chatId,
-          `🎉 Logged in as *${status.firstName ?? status.username}*!\n\nUse 🎯 Set Target to begin.`,
+          `🎉 Logged in as *${status.firstName ?? status.username}*!\n\nTap 🎯 Set Target to begin.`,
           { reply_markup: mainKeyboard() }
         );
       } catch (err: unknown) {
@@ -551,25 +658,76 @@ export function startBot(): TelegramBot {
       return;
     }
 
-    // ── Set Target flow ──
+    // ── Set Target ──
     if (session.step === "waiting_channel") {
       session.channelLink = text.trim();
       session.step = "logged_in";
       await send(
         chatId,
-        `✅ *Target set!*\n\nChannel: \`${session.channelLink}\`\n\nNow tap ✉️ Set DM Message to write your message, or tap 🚀 Start Campaign if you already have one.`,
+        `✅ *Target set!*\n\nChannel: \`${session.channelLink}\`\n\nNow tap ✉️ Set DM Message to write your message, or 🚀 Start Campaign if you already have one.`,
         { reply_markup: mainKeyboard() }
       );
       return;
     }
 
-    // ── Set DM Message flow ──
+    // ── Set DM Message ──
     if (session.step === "waiting_dm_message") {
       session.dmMessage = text.trim();
       session.step = "logged_in";
       await send(
         chatId,
         `✅ *Message saved!*\n\n_"${session.dmMessage}"_\n\nTap 🚀 Start Campaign when ready.`,
+        { reply_markup: mainKeyboard() }
+      );
+      return;
+    }
+
+    // ── Gift Code redemption ──
+    if (session.step === "waiting_gift_code") {
+      const code = text.trim();
+      session.step = "idle";
+
+      const rows = await db.select().from(giftCodesTable).where(eq(giftCodesTable.code, code));
+      const gift = rows[0];
+
+      if (!gift) {
+        await send(chatId, `❌ *Invalid code.* No gift code found for \`${code}\`.\n\nTap 🎁 Gift Code to try again.`);
+        return;
+      }
+      if (gift.used) {
+        await send(chatId, "❌ *This code has already been used.* Contact 📞 Support if you think this is an error.");
+        return;
+      }
+
+      // Mark code as used
+      const now = new Date();
+      await db
+        .update(giftCodesTable)
+        .set({ used: true, usedByChatId: chatId, usedAt: now })
+        .where(eq(giftCodesTable.code, code));
+
+      // Compute expiry
+      const expiresAt = gift.durationDays
+        ? new Date(now.getTime() + gift.durationDays * 86_400_000)
+        : null;
+
+      // Upsert user plan
+      const existing = await db.select().from(userPlansTable).where(eq(userPlansTable.chatId, chatId));
+      if (existing.length > 0) {
+        await db
+          .update(userPlansTable)
+          .set({ plan: gift.planName, expiresAt, activatedAt: now })
+          .where(eq(userPlansTable.chatId, chatId));
+      } else {
+        await db.insert(userPlansTable).values({ chatId, plan: gift.planName, expiresAt, activatedAt: now });
+      }
+
+      await send(
+        chatId,
+        `🎉 *Gift Code Activated!*\n\n` +
+        `✅ Plan: *${gift.planName}*\n` +
+        `⏳ Duration: *${durationLabel(gift.durationDays)}*\n` +
+        (expiresAt ? `📅 Expires: *${expiresAt.toLocaleDateString()}*` : `♾️ *Unlimited access activated!*`),
         { reply_markup: mainKeyboard() }
       );
       return;
