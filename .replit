@@ -30,3 +30,8 @@ externalPort = 80
 [[ports]]
 localPort = 25678
 externalPort = 3000
+
+[userenv]
+
+[userenv.shared]
+ADMIN_BOT_TOKEN = "8659298484:AAFHaTU-1DdJq0EbgaSDrZwxrTFoygaTdGY"

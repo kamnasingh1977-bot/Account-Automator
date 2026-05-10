@@ -14,7 +14,7 @@ import {
   stopBlast,
   blastState,
 } from "./telegram-service";
-import { db, campaignsTable, userPlansTable, giftCodesTable } from "@workspace/db";
+import { db, campaignsTable, userPlansTable, giftCodesTable, botUsersTable, paymentRequestsTable } from "@workspace/db";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
 const SUPPORT_CHAT_ID = 5260253836;
@@ -204,10 +204,32 @@ export function startBot(): TelegramBot {
   // ─── /start ────────────────────────────────────────────────────────────────
   bot.onText(/\/start/, async (msg) => {
     const chatId = msg.chat.id;
+    const fromUser = msg.from;
+
+    // Register or update user in DB
+    const existing = await db.select().from(botUsersTable).where(eq(botUsersTable.chatId, chatId));
+    if (existing.length === 0) {
+      await db.insert(botUsersTable).values({
+        chatId,
+        username: fromUser?.username ?? null,
+        firstName: fromUser?.first_name ?? null,
+      });
+    } else {
+      await db
+        .update(botUsersTable)
+        .set({ username: fromUser?.username ?? null, firstName: fromUser?.first_name ?? null })
+        .where(eq(botUsersTable.chatId, chatId));
+
+      // Block banned users
+      if (existing[0].banned) {
+        await send(chatId, "🚫 You have been banned from using this bot.\n\nContact @SHUBHxSELLER if you believe this is an error.");
+        return;
+      }
+    }
+
     const session = getSession(chatId);
     session.step = "idle";
 
-    const fromUser = msg.from;
     const displayName = fromUser?.username
       ? `@${fromUser.username}`
       : fromUser?.first_name ?? "User";
@@ -534,15 +556,24 @@ export function startBot(): TelegramBot {
           `*Features:*\n${plan.features}\n\n` +
           `*Payment Details:*\n` +
           `💳 UPI ID: \`${plan.upiId}\`\n` +
-          `💰 Amount: *${plan.amount} INR*\n\n` +
-          `After payment, send the screenshot to 📞 Support to get your gift code activated.`;
+          `💰 Amount: *₹${plan.amount}*\n\n` +
+          `1️⃣ Pay via UPI to the ID above\n` +
+          `2️⃣ Tap *Submit Payment Request* below\n` +
+          `3️⃣ Admin will verify and activate your plan`;
+
+        const planKeyboard: TelegramBot.InlineKeyboardMarkup = {
+          inline_keyboard: [
+            [{ text: "💳 Submit Payment Request", callback_data: `submit_pay_${plan.id}` }],
+            ...premiumKeyboard().inline_keyboard,
+          ],
+        };
 
         if (plan.qrPath) {
           try {
             await bot.sendPhoto(chatId, plan.qrPath, {
               caption: details,
               parse_mode: "Markdown",
-              reply_markup: premiumKeyboard(),
+              reply_markup: planKeyboard,
             });
             return;
           } catch {
@@ -550,7 +581,43 @@ export function startBot(): TelegramBot {
           }
         }
 
-        await send(chatId, details, { reply_markup: premiumKeyboard() });
+        await send(chatId, details, { reply_markup: planKeyboard });
+        return;
+      }
+
+      // ── Submit payment request ──
+      if (data === `submit_pay_${plan.id}`) {
+        // Check if already has pending request
+        const pending = await db
+          .select()
+          .from(paymentRequestsTable)
+          .where(eq(paymentRequestsTable.chatId, chatId));
+        const hasPending = pending.some((r) => r.status === "pending");
+
+        if (hasPending) {
+          await send(chatId, "⏳ You already have a pending payment request. Please wait for admin approval.\n\nContact 📞 Support if needed.");
+          return;
+        }
+
+        const fromUser = query.from;
+        await db.insert(paymentRequestsTable).values({
+          chatId,
+          username: fromUser?.username ?? null,
+          firstName: fromUser?.first_name ?? null,
+          planId: plan.id,
+          planName: plan.name,
+          amount: plan.amount,
+          status: "pending",
+        });
+
+        await send(
+          chatId,
+          `✅ *Payment Request Submitted!*\n\n` +
+          `📦 Plan: *${plan.name}*\n` +
+          `💰 Amount: *₹${plan.amount}*\n\n` +
+          `The admin will verify your payment and activate your plan shortly.\n\nYou'll receive a notification here once it's approved.`,
+          { reply_markup: mainKeyboard() }
+        );
         return;
       }
     }

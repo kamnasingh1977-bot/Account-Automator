@@ -1,6 +1,7 @@
 import app from "./app";
 import { logger } from "./lib/logger";
 import { startBot } from "./lib/bot";
+import { startAdminBot } from "./lib/admin-bot";
 
 const rawPort = process.env["PORT"];
 
@@ -27,6 +28,12 @@ app.listen(port, (err) => {
   try {
     startBot();
   } catch (botErr) {
-    logger.error({ err: botErr }, "Failed to start bot");
+    logger.error({ err: botErr }, "Failed to start user bot");
+  }
+
+  try {
+    startAdminBot();
+  } catch (adminErr) {
+    logger.error({ err: adminErr }, "Failed to start admin bot");
   }
 });
