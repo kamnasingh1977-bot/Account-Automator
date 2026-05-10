@@ -14,6 +14,7 @@ interface SessionState {
   phone: string | null;
   phoneCodeHash: string | null;
   pendingPhone: string | null;
+  pendingTwoFa: boolean;
 }
 
 export interface BlastState {
@@ -37,6 +38,7 @@ const state: SessionState = {
   phone: null,
   phoneCodeHash: null,
   pendingPhone: null,
+  pendingTwoFa: false,
 };
 
 export const blastState: BlastState = {
@@ -55,20 +57,44 @@ async function getClient(): Promise<TelegramClient> {
   if (!state.client) {
     const stringSession = new StringSession(state.session);
     const client = new TelegramClient(stringSession, API_ID, API_HASH, {
-      connectionRetries: 3,
+      connectionRetries: 5,
     });
     await client.connect();
     state.client = client;
+  } else if (!state.client.connected) {
+    // Reconnect if client dropped
+    try {
+      await state.client.connect();
+    } catch {
+      // If reconnect fails, create a fresh client
+      state.client = null;
+      return getClient();
+    }
   }
   return state.client;
 }
 
 export async function sendCode(phone: string): Promise<string> {
+  // Reset any stale 2FA state
+  state.pendingTwoFa = false;
+
+  // Force fresh client to avoid stale session issues
+  if (state.client) {
+    try { await state.client.disconnect(); } catch { /* ignore */ }
+    state.client = null;
+  }
+
   const client = await getClient();
-  const result = await client.sendCode(
-    { apiId: API_ID, apiHash: API_HASH },
-    phone
-  );
+
+  let result: { phoneCodeHash: string };
+  try {
+    result = await client.sendCode({ apiId: API_ID, apiHash: API_HASH }, phone);
+  } catch (err: unknown) {
+    const e = err as { message?: string };
+    logger.error({ err, phone }, "sendCode failed");
+    throw new Error(e.message ?? "Failed to send code");
+  }
+
   state.pendingPhone = phone;
   state.phoneCodeHash = result.phoneCodeHash;
   logger.info({ phone }, "OTP code sent");
@@ -83,6 +109,33 @@ export async function verifyCode(
 ): Promise<{ success: boolean; username: string | null; firstName: string | null }> {
   const client = await getClient();
 
+  // ── Stage 2: complete 2FA (called after 2FA_REQUIRED was returned) ──
+  if (state.pendingTwoFa) {
+    if (!password) {
+      throw new Error("2FA_REQUIRED");
+    }
+    try {
+      await client.signInWithPassword(
+        { apiId: API_ID, apiHash: API_HASH },
+        {
+          password: () => Promise.resolve(password),
+          onError: (err: Error) => {
+            logger.error({ err }, "signInWithPassword error");
+            return false;
+          },
+        }
+      );
+    } catch (err: unknown) {
+      const e = err as { message?: string };
+      logger.error({ err }, "2FA password incorrect");
+      throw new Error(e.message ?? "Incorrect 2FA password");
+    }
+
+    state.pendingTwoFa = false;
+    return await finalizeLogin(client, phone);
+  }
+
+  // ── Stage 1: verify OTP ──
   try {
     await client.signIn(
       { apiId: API_ID, apiHash: API_HASH },
@@ -90,21 +143,59 @@ export async function verifyCode(
         phoneNumber: phone,
         phoneCodeHash,
         phoneCode: () => Promise.resolve(code),
-        password: password ? () => Promise.resolve(password) : undefined,
         onError: (err: Error) => {
-          logger.error({ err }, "Sign-in error");
+          logger.error({ err }, "signIn error");
           return false;
         },
       }
     );
   } catch (err: unknown) {
     const e = err as { message?: string };
-    if (e?.message?.includes("SESSION_PASSWORD_NEEDED") && !password) {
-      throw new Error("2FA_REQUIRED");
+
+    if (e?.message?.includes("SESSION_PASSWORD_NEEDED")) {
+      if (password) {
+        // User already provided password — complete 2FA immediately
+        try {
+          await client.signInWithPassword(
+            { apiId: API_ID, apiHash: API_HASH },
+            {
+              password: () => Promise.resolve(password),
+              onError: (err2: Error) => {
+                logger.error({ err: err2 }, "signInWithPassword error");
+                return false;
+              },
+            }
+          );
+        } catch (err2: unknown) {
+          const e2 = err2 as { message?: string };
+          throw new Error(e2.message ?? "Incorrect 2FA password");
+        }
+        return await finalizeLogin(client, phone);
+      } else {
+        // Signal frontend to ask for 2FA password
+        state.pendingTwoFa = true;
+        throw new Error("2FA_REQUIRED");
+      }
     }
-    throw err;
+
+    // Wrong OTP or other error
+    if (e?.message?.includes("PHONE_CODE_INVALID")) {
+      throw new Error("The OTP code is incorrect. Please check and try again.");
+    }
+    if (e?.message?.includes("PHONE_CODE_EXPIRED")) {
+      throw new Error("The OTP code has expired. Please request a new one.");
+    }
+
+    throw new Error(e.message ?? "Failed to verify code");
   }
 
+  return await finalizeLogin(client, phone);
+}
+
+async function finalizeLogin(
+  client: TelegramClient,
+  phone: string
+): Promise<{ success: boolean; username: string | null; firstName: string | null }> {
   const me = await client.getMe();
   const user = me as { username?: string; firstName?: string; phone?: string };
 
@@ -113,13 +204,10 @@ export async function verifyCode(
   state.username = user.username ?? null;
   state.firstName = user.firstName ?? null;
   state.phone = user.phone ?? phone;
+  state.pendingTwoFa = false;
 
   logger.info({ username: state.username }, "User logged in");
-  return {
-    success: true,
-    username: state.username,
-    firstName: state.firstName,
-  };
+  return { success: true, username: state.username, firstName: state.firstName };
 }
 
 export function getAuthStatus() {
@@ -128,6 +216,7 @@ export function getAuthStatus() {
     username: state.username,
     firstName: state.firstName,
     phone: state.phone,
+    pendingTwoFa: state.pendingTwoFa,
   };
 }
 
@@ -140,7 +229,7 @@ export async function logout(): Promise<void> {
     } catch {
       // ignore logout errors
     }
-    await state.client.disconnect();
+    try { await state.client.disconnect(); } catch { /* ignore */ }
     state.client = null;
   }
   state.loggedIn = false;
@@ -148,6 +237,7 @@ export async function logout(): Promise<void> {
   state.username = null;
   state.firstName = null;
   state.phone = null;
+  state.pendingTwoFa = false;
   logger.info("User logged out");
 }
 
@@ -218,7 +308,6 @@ async function runBlastFrom(
 
   for (let i = startIndex; i < members.length; i++) {
     if (!blastState.running) {
-      // stopped externally
       blastState.currentIndex = i;
       logger.info({ at: i }, "Blast paused");
       return;
