@@ -1,5 +1,7 @@
 import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
+import { eq } from "drizzle-orm";
+import { db, telegramSessionsTable } from "@workspace/db";
 import { logger } from "./logger";
 
 const API_ID = parseInt(process.env.TELEGRAM_API_ID ?? "0", 10);
@@ -52,6 +54,94 @@ export const blastState: BlastState = {
   members: [],
   currentIndex: 0,
 };
+
+// ─── Session persistence ───────────────────────────────────────────────────
+
+export async function initSession(): Promise<void> {
+  try {
+    const rows = await db.select().from(telegramSessionsTable);
+    const saved = rows[0];
+    if (!saved) {
+      logger.info("No saved Telegram session found — user must log in");
+      return;
+    }
+
+    state.session = saved.session;
+    state.phone = saved.phone;
+    state.username = saved.username ?? null;
+    state.firstName = saved.firstName ?? null;
+
+    // Try to restore connection with saved session
+    const stringSession = new StringSession(saved.session);
+    const client = new TelegramClient(stringSession, API_ID, API_HASH, {
+      connectionRetries: 5,
+    });
+
+    try {
+      await client.connect();
+      // Verify the session is still valid
+      const me = await client.getMe();
+      const user = me as { username?: string; firstName?: string; phone?: string };
+
+      state.client = client;
+      state.loggedIn = true;
+      state.username = user.username ?? saved.username ?? null;
+      state.firstName = user.firstName ?? saved.firstName ?? null;
+      state.phone = user.phone ?? saved.phone;
+
+      logger.info({ username: state.username }, "Session restored from DB — user is logged in");
+    } catch (err) {
+      logger.warn({ err }, "Saved session is expired or invalid — user must log in again");
+      // Clear the stale session from DB
+      await db.delete(telegramSessionsTable).where(eq(telegramSessionsTable.phone, saved.phone));
+      state.session = "";
+      state.phone = null;
+      state.username = null;
+      state.firstName = null;
+      try { await client.disconnect(); } catch { /* ignore */ }
+    }
+  } catch (err) {
+    logger.error({ err }, "Failed to load session from DB");
+  }
+}
+
+async function saveSessionToDB(): Promise<void> {
+  if (!state.phone || !state.session) return;
+  try {
+    await db
+      .insert(telegramSessionsTable)
+      .values({
+        phone: state.phone,
+        session: state.session,
+        username: state.username ?? null,
+        firstName: state.firstName ?? null,
+      })
+      .onConflictDoUpdate({
+        target: telegramSessionsTable.phone,
+        set: {
+          session: state.session,
+          username: state.username ?? null,
+          firstName: state.firstName ?? null,
+          savedAt: new Date(),
+        },
+      });
+    logger.info({ phone: state.phone }, "Session saved to DB");
+  } catch (err) {
+    logger.error({ err }, "Failed to save session to DB");
+  }
+}
+
+async function clearSessionFromDB(): Promise<void> {
+  if (!state.phone) return;
+  try {
+    await db.delete(telegramSessionsTable).where(eq(telegramSessionsTable.phone, state.phone));
+    logger.info("Session cleared from DB");
+  } catch (err) {
+    logger.error({ err }, "Failed to clear session from DB");
+  }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 
 async function getClient(): Promise<TelegramClient> {
   if (!state.client) {
@@ -206,6 +296,9 @@ async function finalizeLogin(
   state.phone = user.phone ?? phone;
   state.pendingTwoFa = false;
 
+  // Persist session so it survives server restarts
+  await saveSessionToDB();
+
   logger.info({ username: state.username }, "User logged in");
   return { success: true, username: state.username, firstName: state.firstName };
 }
@@ -221,6 +314,9 @@ export function getAuthStatus() {
 }
 
 export async function logout(): Promise<void> {
+  // Clear saved session from DB first (before we lose the phone reference)
+  await clearSessionFromDB();
+
   if (state.client) {
     try {
       await state.client.invoke(
