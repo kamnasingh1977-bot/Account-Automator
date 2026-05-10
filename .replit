@@ -1,4 +1,4 @@
-modules = ["nodejs-24", "postgresql-16"]
+modules = ["nodejs-24"]
 
 [deployment]
 router = "application"
@@ -18,23 +18,3 @@ expertMode = true
 [postMerge]
 path = "scripts/post-merge.sh"
 timeoutMs = 20000
-
-[[ports]]
-localPort = 8080
-externalPort = 8080
-
-[[ports]]
-localPort = 8081
-externalPort = 80
-
-[[ports]]
-localPort = 25678
-externalPort = 3000
-
-[userenv]
-
-[userenv.shared]
-ADMIN_BOT_TOKEN = "8659298484:AAFHaTU-1DdJq0EbgaSDrZwxrTFoygaTdGY"
-
-[nix]
-channel = "stable-25_05"
