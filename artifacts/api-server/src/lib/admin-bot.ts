@@ -29,6 +29,11 @@ function durationLabel(days: number | null): string {
   return `${days} Days`;
 }
 
+function usesLabel(uses: number | null): string {
+  if (uses === null) return "♾️ Unlimited";
+  return `${uses} user${uses === 1 ? "" : "s"}`;
+}
+
 function isAdmin(chatId: number): boolean {
   return chatId === ADMIN_CHAT_ID;
 }
@@ -38,8 +43,12 @@ interface AdminSession {
   step:
     | "idle"
     | "waiting_ban_id"
-    | "waiting_unban_id"
-    | "waiting_broadcast";
+    | "waiting_broadcast"
+    | "waiting_custom_code";
+  pendingGc?: {
+    code: string;
+    durationDays?: number | null;
+  };
 }
 
 const sessions = new Map<number, AdminSession>();
@@ -68,19 +77,49 @@ function adminKeyboard(): TelegramBot.InlineKeyboardMarkup {
   };
 }
 
+function giftTypeKeyboard(): TelegramBot.InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: "✏️ Custom Code", callback_data: "gc_type_custom" },
+        { text: "🎲 Random Code", callback_data: "gc_type_random" },
+      ],
+      [{ text: "⬅️ Back", callback_data: "admin_back" }],
+    ],
+  };
+}
+
 function giftDurationKeyboard(): TelegramBot.InlineKeyboardMarkup {
   return {
     inline_keyboard: [
       [
-        { text: "1 Day", callback_data: "gc_1" },
-        { text: "3 Days", callback_data: "gc_3" },
-        { text: "7 Days", callback_data: "gc_7" },
+        { text: "1 Day", callback_data: "gc_dur_1" },
+        { text: "3 Days", callback_data: "gc_dur_3" },
+        { text: "7 Days", callback_data: "gc_dur_7" },
       ],
       [
-        { text: "1 Month", callback_data: "gc_30" },
-        { text: "♾️ Unlimited", callback_data: "gc_0" },
+        { text: "1 Month", callback_data: "gc_dur_30" },
+        { text: "♾️ Unlimited", callback_data: "gc_dur_0" },
       ],
-      [{ text: "⬅️ Back", callback_data: "admin_back" }],
+      [{ text: "⬅️ Back", callback_data: "admin_giftcode" }],
+    ],
+  };
+}
+
+function giftUsesKeyboard(): TelegramBot.InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: "1 Use", callback_data: "gc_uses_1" },
+        { text: "3 Uses", callback_data: "gc_uses_3" },
+        { text: "5 Uses", callback_data: "gc_uses_5" },
+      ],
+      [
+        { text: "10 Uses", callback_data: "gc_uses_10" },
+        { text: "25 Uses", callback_data: "gc_uses_25" },
+        { text: "♾️ Unlimited", callback_data: "gc_uses_0" },
+      ],
+      [{ text: "⬅️ Back", callback_data: "admin_giftcode" }],
     ],
   };
 }
@@ -156,6 +195,7 @@ export function startAdminBot(): TelegramBot {
     // ── Back ──
     if (data === "admin_back") {
       session.step = "idle";
+      session.pendingGc = undefined;
       const totalUsers = await db.select().from(botUsersTable);
       const totalPremium = await db
         .select()
@@ -301,14 +341,13 @@ export function startAdminBot(): TelegramBot {
       }
 
       const now = new Date();
-      const expiresAt = new Date(now.getTime() + 30 * 86_400_000); // 1 month default
+      const expiresAt = new Date(now.getTime() + 30 * 86_400_000);
 
       await db
         .update(paymentRequestsTable)
         .set({ status: "approved", reviewedAt: now })
         .where(eq(paymentRequestsTable.id, reqId));
 
-      // Upsert plan
       const existing = await db
         .select()
         .from(userPlansTable)
@@ -324,7 +363,6 @@ export function startAdminBot(): TelegramBot {
           .values({ chatId: req.chatId, plan: req.planId, expiresAt, activatedAt: now });
       }
 
-      // Notify user
       bot
         .sendMessage(
           req.chatId,
@@ -355,7 +393,6 @@ export function startAdminBot(): TelegramBot {
         .set({ status: "rejected", reviewedAt: new Date() })
         .where(eq(paymentRequestsTable.id, reqId));
 
-      // Notify user
       bot
         .sendMessage(
           req.chatId,
@@ -413,27 +450,121 @@ export function startAdminBot(): TelegramBot {
       return;
     }
 
-    // ── 🎁 Gift Code ──
+    // ── 🎁 Gift Code — entry ──
     if (data === "admin_giftcode") {
       session.step = "idle";
-      await send(chatId, "🎁 *Generate Gift Code*\n\nSelect the duration for this code:", {
-        reply_markup: giftDurationKeyboard(),
-      });
-      return;
-    }
+      session.pendingGc = undefined;
 
-    // ── Gift code duration selected ──
-    if (data.startsWith("gc_")) {
-      const raw = data.replace("gc_", "");
-      const durationDays = raw === "0" ? null : parseInt(raw, 10);
-      const code = randomCode();
+      const codes = await db
+        .select()
+        .from(giftCodesTable)
+        .orderBy(desc(giftCodesTable.createdAt));
 
-      await db.insert(giftCodesTable).values({ code, durationDays, planName: "premium" });
+      let summary = "";
+      if (codes.length > 0) {
+        const recent = codes.slice(0, 5);
+        summary = `\n\n*Recent codes (${codes.length} total):*\n` +
+          recent.map((c) => {
+            const uses = c.maxUses === null ? "∞" : `${c.usedCount}/${c.maxUses}`;
+            return `• \`${c.code}\` — ${durationLabel(c.durationDays)} — ${uses} uses`;
+          }).join("\n");
+      }
 
       await send(
         chatId,
-        `✅ *Gift Code Generated!*\n\n🎟️ Code: \`${code}\`\n⏳ Duration: *${durationLabel(durationDays)}*\n\nShare this with the user. They tap 🎁 Gift Code in the main bot and enter it.`,
+        `🎁 *Gift Code Creator*\n\nChoose how to set the code:${summary}`,
+        { reply_markup: giftTypeKeyboard() }
+      );
+      return;
+    }
+
+    // ── Gift Code — custom code ──
+    if (data === "gc_type_custom") {
+      session.step = "waiting_custom_code";
+      session.pendingGc = { code: "" };
+      await send(
+        chatId,
+        `✏️ *Custom Code*\n\nType your desired code below (letters and numbers only, no spaces):\n\n_Example: SUMMER25_`
+      );
+      return;
+    }
+
+    // ── Gift Code — random code ──
+    if (data === "gc_type_random") {
+      const code = randomCode();
+      session.pendingGc = { code };
+      await send(
+        chatId,
+        `🎲 *Random code generated:* \`${code}\`\n\nNow select the *duration* for this code:`,
         { reply_markup: giftDurationKeyboard() }
+      );
+      return;
+    }
+
+    // ── Gift Code — duration ──
+    if (data.startsWith("gc_dur_")) {
+      const raw = data.replace("gc_dur_", "");
+      const durationDays = raw === "0" ? null : parseInt(raw, 10);
+
+      if (!session.pendingGc?.code) {
+        await send(chatId, "❌ Session expired. Tap 🎁 Gift Code to start again.", { reply_markup: adminKeyboard() });
+        return;
+      }
+
+      session.pendingGc.durationDays = durationDays;
+
+      await send(
+        chatId,
+        `📦 Code: \`${session.pendingGc.code}\`\n⏳ Duration: *${durationLabel(durationDays)}*\n\nNow select *how many users* can redeem this code:`,
+        { reply_markup: giftUsesKeyboard() }
+      );
+      return;
+    }
+
+    // ── Gift Code — max uses (final step) ──
+    if (data.startsWith("gc_uses_")) {
+      const raw = data.replace("gc_uses_", "");
+      const maxUses = raw === "0" ? null : parseInt(raw, 10);
+
+      if (!session.pendingGc?.code || session.pendingGc.durationDays === undefined) {
+        await send(chatId, "❌ Session expired. Tap 🎁 Gift Code to start again.", { reply_markup: adminKeyboard() });
+        return;
+      }
+
+      const { code, durationDays } = session.pendingGc;
+      session.pendingGc = undefined;
+
+      // Check for duplicate code
+      const existing = await db
+        .select()
+        .from(giftCodesTable)
+        .where(eq(giftCodesTable.code, code));
+
+      if (existing.length > 0) {
+        await send(
+          chatId,
+          `❌ Code \`${code}\` already exists. Tap 🎁 Gift Code to create a new one.`,
+          { reply_markup: adminKeyboard() }
+        );
+        return;
+      }
+
+      await db.insert(giftCodesTable).values({
+        code,
+        durationDays,
+        planName: "premium",
+        maxUses,
+        usedCount: 0,
+      });
+
+      await send(
+        chatId,
+        `✅ *Gift Code Created!*\n\n` +
+        `🎟️ Code: \`${code}\`\n` +
+        `⏳ Duration: *${durationLabel(durationDays)}*\n` +
+        `👥 Max Uses: *${usesLabel(maxUses)}*\n\n` +
+        `Share this code with users. They tap 🎁 Gift Code in the main bot and enter it.`,
+        { reply_markup: giftTypeKeyboard() }
       );
       return;
     }
@@ -456,6 +587,25 @@ export function startAdminBot(): TelegramBot {
     if (text.startsWith("/")) return;
 
     const session = getSession(chatId);
+
+    // ── Custom code input ──
+    if (session.step === "waiting_custom_code") {
+      const code = text.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (code.length < 3) {
+        await bot.sendMessage(chatId, "❌ Code must be at least 3 characters. Try again:", { parse_mode: "Markdown" });
+        return;
+      }
+
+      session.step = "idle";
+      session.pendingGc = { code };
+
+      await bot.sendMessage(
+        chatId,
+        `✅ Code set: \`${code}\`\n\nNow select the *duration* for this code:`,
+        { parse_mode: "Markdown", reply_markup: giftDurationKeyboard() }
+      );
+      return;
+    }
 
     // ── Ban flow ──
     if (session.step === "waiting_ban_id") {

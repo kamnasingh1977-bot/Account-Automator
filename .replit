@@ -1,4 +1,4 @@
-modules = ["nodejs-24"]
+modules = ["nodejs-24", "postgresql-16"]
 
 [deployment]
 router = "application"
@@ -35,3 +35,6 @@ externalPort = 3000
 
 [userenv.shared]
 ADMIN_BOT_TOKEN = "8659298484:AAFHaTU-1DdJq0EbgaSDrZwxrTFoygaTdGY"
+
+[nix]
+channel = "stable-25_05"

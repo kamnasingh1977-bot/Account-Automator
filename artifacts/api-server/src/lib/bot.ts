@@ -14,7 +14,7 @@ import {
   stopBlast,
   blastState,
 } from "./telegram-service";
-import { db, campaignsTable, userPlansTable, giftCodesTable, botUsersTable, paymentRequestsTable } from "@workspace/db";
+import { db, campaignsTable, userPlansTable, giftCodesTable, giftCodeUsesTable, botUsersTable, paymentRequestsTable } from "@workspace/db";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
 const SUPPORT_CHAT_ID = 5260253836;
@@ -751,26 +751,41 @@ export function startBot(): TelegramBot {
 
     // ── Gift Code redemption ──
     if (session.step === "waiting_gift_code") {
-      const code = text.trim();
+      const code = text.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
       session.step = "idle";
 
       const rows = await db.select().from(giftCodesTable).where(eq(giftCodesTable.code, code));
       const gift = rows[0];
 
       if (!gift) {
-        await send(chatId, `❌ *Invalid code.* No gift code found for \`${code}\`.\n\nTap 🎁 Gift Code to try again.`);
-        return;
-      }
-      if (gift.used) {
-        await send(chatId, "❌ *This code has already been used.* Contact 📞 Support if you think this is an error.");
+        await send(chatId, `❌ *Invalid code.* No gift code found for \`${code}\`.\n\nDouble-check and tap 🎁 Gift Code to try again.`);
         return;
       }
 
-      // Mark code as used
+      // Check if this user already redeemed this code
+      const alreadyUsed = await db
+        .select()
+        .from(giftCodeUsesTable)
+        .where(eq(giftCodeUsesTable.code, code))
+        .then((r) => r.some((u) => u.chatId === chatId));
+
+      if (alreadyUsed) {
+        await send(chatId, "❌ *You have already redeemed this code.* Each code can only be used once per user.\n\nContact 📞 Support if you need help.");
+        return;
+      }
+
+      // Check max uses
+      if (gift.maxUses !== null && gift.usedCount >= gift.maxUses) {
+        await send(chatId, "❌ *This code has reached its maximum uses.* It is no longer valid.\n\nContact 📞 Support to get a new code.");
+        return;
+      }
+
+      // Record use and increment counter
       const now = new Date();
+      await db.insert(giftCodeUsesTable).values({ code, chatId, usedAt: now });
       await db
         .update(giftCodesTable)
-        .set({ used: true, usedByChatId: chatId, usedAt: now })
+        .set({ usedCount: gift.usedCount + 1 })
         .where(eq(giftCodesTable.code, code));
 
       // Compute expiry
