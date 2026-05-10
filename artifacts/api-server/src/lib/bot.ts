@@ -15,6 +15,7 @@ import {
   blastState,
 } from "./telegram-service";
 import { db, campaignsTable, userPlansTable, giftCodesTable, giftCodeUsesTable, botUsersTable, paymentRequestsTable } from "@workspace/db";
+import { sharedState } from "./shared-state";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
 const SUPPORT_CHAT_ID = 5260253836;
@@ -32,36 +33,43 @@ const WELCOME_IMAGE = path.join(
 );
 
 // ─── Premium Plans ────────────────────────────────────────────────────────────
-// Replace upiId and qrPath with your actual details before going live.
+const UPI_ID = "Shubhang-is-nxt@fam";
+
 const PLANS = [
   {
-    id: "basic",
-    label: "⭐ Basic — ₹199/month",
-    name: "Basic",
-    price: "₹199 / month",
-    features: "• 500 DMs per day\n• 1 account\n• Standard speed",
-    upiId: "yourname@upi",
+    id: "1day",
+    label: "🌟 1 Day — ₹49",
+    name: "1 Day",
+    features: "• Full bot access for 1 day\n• Unlimited DMs\n• All features unlocked",
+    upiId: UPI_ID,
+    amount: "49",
+    qrPath: null as string | null,
+  },
+  {
+    id: "3day",
+    label: "⚡ 3 Days — ₹99",
+    name: "3 Days",
+    features: "• Full bot access for 3 days\n• Unlimited DMs\n• All features unlocked",
+    upiId: UPI_ID,
+    amount: "99",
+    qrPath: null as string | null,
+  },
+  {
+    id: "7day",
+    label: "🚀 7 Days — ₹199",
+    name: "7 Days",
+    features: "• Full bot access for 7 days\n• Unlimited DMs\n• All features unlocked\n• Priority support",
+    upiId: UPI_ID,
     amount: "199",
     qrPath: null as string | null,
   },
   {
-    id: "pro",
-    label: "🚀 Pro — ₹499/month",
-    name: "Pro",
-    price: "₹499 / month",
-    features: "• Unlimited DMs\n• 3 accounts\n• Fast speed\n• Priority support",
-    upiId: "yourname@upi",
+    id: "30day",
+    label: "💎 30 Days — ₹499",
+    name: "30 Days",
+    features: "• Full bot access for 30 days\n• Unlimited DMs\n• All features unlocked\n• Priority support\n• Best value!",
+    upiId: UPI_ID,
     amount: "499",
-    qrPath: null as string | null,
-  },
-  {
-    id: "ultra",
-    label: "💎 Ultra — ₹999/month",
-    name: "Ultra",
-    price: "₹999 / month",
-    features: "• Unlimited DMs\n• 10 accounts\n• Turbo speed\n• Dedicated support\n• Gift codes",
-    upiId: "yourname@upi",
-    amount: "999",
     qrPath: null as string | null,
   },
 ];
@@ -227,6 +235,12 @@ export function startBot(): TelegramBot {
       }
     }
 
+    // Maintenance mode — block non-admins
+    if (sharedState.maintenanceMode && !ADMIN_IDS.includes(chatId)) {
+      await send(chatId, "🔧 *Bot Under Maintenance*\n\nWe're currently performing maintenance. Please try again soon.\n\nContact @SHUBHxSELLER for updates.");
+      return;
+    }
+
     const session = getSession(chatId);
     session.step = "idle";
 
@@ -329,6 +343,12 @@ export function startBot(): TelegramBot {
     const chatId = query.message?.chat.id;
     if (!chatId) return;
     await bot.answerCallbackQuery(query.id);
+
+    // Maintenance mode — block non-admins from all button actions
+    if (sharedState.maintenanceMode && !ADMIN_IDS.includes(chatId)) {
+      await send(chatId, "🔧 *Bot Under Maintenance*\n\nPlease try again soon. Contact @SHUBHxSELLER for updates.");
+      return;
+    }
 
     const session = getSession(chatId);
     const data = query.data ?? "";

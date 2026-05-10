@@ -1,6 +1,7 @@
 import TelegramBot from "node-telegram-bot-api";
 import { eq, desc } from "drizzle-orm";
 import { logger } from "./logger";
+import { sharedState } from "./shared-state";
 import {
   db,
   botUsersTable,
@@ -59,6 +60,9 @@ function getSession(chatId: number): AdminSession {
 
 // ─── Keyboards ────────────────────────────────────────────────────────────────
 function adminKeyboard(): TelegramBot.InlineKeyboardMarkup {
+  const mainLabel = sharedState.maintenanceMode
+    ? "🟢 Maintenance: ON — Tap to Disable"
+    : "🔧 Maintenance Mode: OFF — Tap to Enable";
   return {
     inline_keyboard: [
       [
@@ -66,12 +70,18 @@ function adminKeyboard(): TelegramBot.InlineKeyboardMarkup {
         { text: "💳 Payments", callback_data: "admin_payments" },
       ],
       [
-        { text: "⏳ Payment Pending", callback_data: "admin_pending" },
-        { text: "🚫 Ban User", callback_data: "admin_ban" },
+        { text: "⏳ Payments Pending", callback_data: "admin_pending" },
       ],
       [
-        { text: "🎁 Gift Code", callback_data: "admin_giftcode" },
+        { text: "🚫 Ban User", callback_data: "admin_ban" },
+        { text: "✅ Unban User", callback_data: "admin_unban" },
+      ],
+      [
+        { text: "🎁 Gift Codes", callback_data: "admin_giftcode" },
         { text: "📢 Broadcast", callback_data: "admin_broadcast" },
+      ],
+      [
+        { text: mainLabel, callback_data: "admin_maintenance" },
       ],
     ],
   };
@@ -130,6 +140,33 @@ function backKeyboard(): TelegramBot.InlineKeyboardMarkup {
   };
 }
 
+async function sendPanel(send: (chatId: number, text: string, extra?: TelegramBot.SendMessageOptions) => Promise<TelegramBot.Message>, chatId: number) {
+  const totalUsers = await db.select().from(botUsersTable);
+  const totalPremium = await db
+    .select()
+    .from(userPlansTable)
+    .then((rows) => rows.filter((r) => r.plan !== "free").length);
+  const pending = await db
+    .select()
+    .from(paymentRequestsTable)
+    .then((rows) => rows.filter((r) => r.status === "pending").length);
+
+  const modeStatus = sharedState.maintenanceMode
+    ? "🟡 *Maintenance: ON*"
+    : "🟢 *Bot: Live*";
+
+  await send(
+    chatId,
+    `🛡️ *Admin Panel — Midnight Auto DM*\n\n` +
+      `👥 Total Users: *${totalUsers.length}*\n` +
+      `💎 Premium Active: *${totalPremium}*\n` +
+      `⏳ Pending Payments: *${pending}*\n` +
+      `Status: ${modeStatus}\n\n` +
+      `Select an option below:`,
+    { reply_markup: adminKeyboard() }
+  );
+}
+
 // ─── Main export ──────────────────────────────────────────────────────────────
 let adminBotInstance: TelegramBot | null = null;
 
@@ -161,26 +198,7 @@ export function startAdminBot(): TelegramBot {
   bot.onText(/\/start/, async (msg) => {
     const chatId = msg.chat.id;
     if (!guard(chatId)) return;
-
-    const totalUsers = await db.select().from(botUsersTable);
-    const totalPremium = await db
-      .select()
-      .from(userPlansTable)
-      .then((rows) => rows.filter((r) => r.plan !== "free").length);
-    const pending = await db
-      .select()
-      .from(paymentRequestsTable)
-      .then((rows) => rows.filter((r) => r.status === "pending").length);
-
-    await send(
-      chatId,
-      `🛡️ *Admin Panel — Midnight Auto DM*\n\n` +
-        `👥 Total Users: *${totalUsers.length}*\n` +
-        `💎 Premium Active: *${totalPremium}*\n` +
-        `⏳ Pending Payments: *${pending}*\n\n` +
-        `Select an option below:`,
-      { reply_markup: adminKeyboard() }
-    );
+    await sendPanel(send, chatId);
   });
 
   // Callback query handler
@@ -196,21 +214,7 @@ export function startAdminBot(): TelegramBot {
     if (data === "admin_back") {
       session.step = "idle";
       session.pendingGc = undefined;
-      const totalUsers = await db.select().from(botUsersTable);
-      const totalPremium = await db
-        .select()
-        .from(userPlansTable)
-        .then((rows) => rows.filter((r) => r.plan !== "free").length);
-      const pending = await db
-        .select()
-        .from(paymentRequestsTable)
-        .then((rows) => rows.filter((r) => r.status === "pending").length);
-
-      await send(
-        chatId,
-        `🛡️ *Admin Panel*\n\n👥 Total Users: *${totalUsers.length}*\n💎 Premium Active: *${totalPremium}*\n⏳ Pending Payments: *${pending}*`,
-        { reply_markup: adminKeyboard() }
-      );
+      await sendPanel(send, chatId);
       return;
     }
 
@@ -253,7 +257,7 @@ export function startAdminBot(): TelegramBot {
       return;
     }
 
-    // ── 💳 Payments (approved premium users) ──
+    // ── 💳 Payments ──
     if (data === "admin_payments") {
       const premiumRows = await db
         .select()
@@ -335,13 +339,11 @@ export function startAdminBot(): TelegramBot {
         .from(paymentRequestsTable)
         .where(eq(paymentRequestsTable.id, reqId));
       const req = rows[0];
-      if (!req) {
-        await send(chatId, "❌ Request not found.");
-        return;
-      }
+      if (!req) { await send(chatId, "❌ Request not found."); return; }
 
       const now = new Date();
-      const expiresAt = new Date(now.getTime() + 30 * 86_400_000);
+      const durationDays = parseInt(req.planId?.replace(/\D/g, "") || "30", 10) || 30;
+      const expiresAt = new Date(now.getTime() + durationDays * 86_400_000);
 
       await db
         .update(paymentRequestsTable)
@@ -363,15 +365,13 @@ export function startAdminBot(): TelegramBot {
           .values({ chatId: req.chatId, plan: req.planId, expiresAt, activatedAt: now });
       }
 
-      bot
-        .sendMessage(
-          req.chatId,
-          `🎉 *Payment Approved!*\n\nYour *${req.planName}* plan is now active.\n📅 Expires: ${expiresAt.toLocaleDateString()}\n\nThank you for your purchase! 🙏`,
-          { parse_mode: "Markdown" }
-        )
-        .catch(() => {});
+      bot.sendMessage(
+        req.chatId,
+        `🎉 *Payment Approved!*\n\nYour *${req.planName}* plan is now active.\n📅 Expires: ${expiresAt.toLocaleDateString()}\n\nThank you! 🙏`,
+        { parse_mode: "Markdown" }
+      ).catch(() => {});
 
-      await send(chatId, `✅ Approved #${reqId} — ${req.firstName ?? req.chatId} activated *${req.planName}*.`);
+      await send(chatId, `✅ Approved #${reqId} — *${req.planName}* activated for \`${req.chatId}\`.`);
       return;
     }
 
@@ -383,60 +383,63 @@ export function startAdminBot(): TelegramBot {
         .from(paymentRequestsTable)
         .where(eq(paymentRequestsTable.id, reqId));
       const req = rows[0];
-      if (!req) {
-        await send(chatId, "❌ Request not found.");
-        return;
-      }
+      if (!req) { await send(chatId, "❌ Request not found."); return; }
 
       await db
         .update(paymentRequestsTable)
         .set({ status: "rejected", reviewedAt: new Date() })
         .where(eq(paymentRequestsTable.id, reqId));
 
-      bot
-        .sendMessage(
-          req.chatId,
-          `❌ *Payment Rejected*\n\nYour payment request for *${req.planName}* could not be verified.\n\nIf you believe this is a mistake, contact 📞 @SHUBHxSELLER with your payment screenshot.`,
-          { parse_mode: "Markdown" }
-        )
-        .catch(() => {});
+      bot.sendMessage(
+        req.chatId,
+        `❌ *Payment Rejected*\n\nYour payment for *${req.planName}* could not be verified.\n\nContact @SHUBHxSELLER with your payment screenshot if you believe this is a mistake.`,
+        { parse_mode: "Markdown" }
+      ).catch(() => {});
 
-      await send(chatId, `❌ Rejected #${reqId} — user has been notified.`);
+      await send(chatId, `❌ Rejected #${reqId} — user notified.`);
       return;
     }
 
     // ── 🚫 Ban User ──
     if (data === "admin_ban") {
+      session.step = "waiting_ban_id";
+      await send(
+        chatId,
+        `🚫 *Ban User*\n\nSend the *Chat ID* of the user you want to ban:\n_(You can find user IDs in the 👥 Users list)_`,
+        { reply_markup: backKeyboard() }
+      );
+      return;
+    }
+
+    // ── ✅ Unban User ──
+    if (data === "admin_unban") {
       const banned = await db
         .select()
         .from(botUsersTable)
         .then((rows) => rows.filter((r) => r.banned));
 
-      let msg = `🚫 *Ban User*\n\nSend a user's Chat ID to ban them.\n\n`;
-
-      if (banned.length > 0) {
-        msg += `*Currently Banned (${banned.length}):*\n`;
-        const buttons: TelegramBot.InlineKeyboardButton[][] = banned.map((u) => [
-          {
-            text: `🔓 Unban ${u.firstName ?? u.chatId}`,
-            callback_data: `unban_${u.chatId}`,
-          },
-        ]);
-        buttons.push([{ text: "⬅️ Back", callback_data: "admin_back" }]);
-
-        session.step = "waiting_ban_id";
-        await send(chatId, msg + banned.map((u) => `• \`${u.chatId}\` @${u.username ?? "—"}`).join("\n"), {
-          reply_markup: { inline_keyboard: buttons },
-        });
-      } else {
-        msg += "No users are currently banned.";
-        session.step = "waiting_ban_id";
-        await send(chatId, msg, { reply_markup: backKeyboard() });
+      if (banned.length === 0) {
+        await send(chatId, "✅ *Unban User*\n\nNo users are currently banned.", { reply_markup: backKeyboard() });
+        return;
       }
+
+      const buttons: TelegramBot.InlineKeyboardButton[][] = banned.map((u) => [
+        {
+          text: `🔓 Unban: ${u.firstName ?? "Unknown"} (@${u.username ?? "—"}) | ${u.chatId}`,
+          callback_data: `unban_${u.chatId}`,
+        },
+      ]);
+      buttons.push([{ text: "⬅️ Back to Panel", callback_data: "admin_back" }]);
+
+      await send(
+        chatId,
+        `✅ *Unban User*\n\n*Currently Banned (${banned.length}):*\nTap a user to unban them:`,
+        { reply_markup: { inline_keyboard: buttons } }
+      );
       return;
     }
 
-    // ── Unban ──
+    // ── Unban (individual) ──
     if (data.startsWith("unban_")) {
       const targetId = parseInt(data.replace("unban_", ""), 10);
       await db
@@ -446,11 +449,11 @@ export function startAdminBot(): TelegramBot {
 
       bot.sendMessage(targetId, "✅ You have been *unbanned*. You can now use the bot again.", { parse_mode: "Markdown" }).catch(() => {});
       session.step = "idle";
-      await send(chatId, `✅ User \`${targetId}\` has been unbanned.`, { reply_markup: adminKeyboard() });
+      await send(chatId, `✅ User \`${targetId}\` has been unbanned and notified.`, { reply_markup: adminKeyboard() });
       return;
     }
 
-    // ── 🎁 Gift Code — entry ──
+    // ── 🎁 Gift Codes ──
     if (data === "admin_giftcode") {
       session.step = "idle";
       session.pendingGc = undefined;
@@ -482,20 +485,17 @@ export function startAdminBot(): TelegramBot {
     if (data === "gc_type_custom") {
       session.step = "waiting_custom_code";
       session.pendingGc = { code: "" };
-      await send(
-        chatId,
-        `✏️ *Custom Code*\n\nType your desired code below (letters and numbers only, no spaces):\n\n_Example: SUMMER25_`
-      );
+      await send(chatId, `✏️ *Custom Code*\n\nType your desired gift code below:\n_(Letters and numbers only, min 3 chars — e.g. VIP7DAY)_`);
       return;
     }
 
-    // ── Gift Code — random code ──
+    // ── Gift Code — random ──
     if (data === "gc_type_random") {
       const code = randomCode();
       session.pendingGc = { code };
       await send(
         chatId,
-        `🎲 *Random code generated:* \`${code}\`\n\nNow select the *duration* for this code:`,
+        `🎲 *Random code:* \`${code}\`\n\nNow select the *duration*:`,
         { reply_markup: giftDurationKeyboard() }
       );
       return;
@@ -507,12 +507,11 @@ export function startAdminBot(): TelegramBot {
       const durationDays = raw === "0" ? null : parseInt(raw, 10);
 
       if (!session.pendingGc?.code) {
-        await send(chatId, "❌ Session expired. Tap 🎁 Gift Code to start again.", { reply_markup: adminKeyboard() });
+        await send(chatId, "❌ Session expired. Tap 🎁 Gift Codes to start again.", { reply_markup: adminKeyboard() });
         return;
       }
 
       session.pendingGc.durationDays = durationDays;
-
       await send(
         chatId,
         `📦 Code: \`${session.pendingGc.code}\`\n⏳ Duration: *${durationLabel(durationDays)}*\n\nNow select *how many users* can redeem this code:`,
@@ -527,35 +526,24 @@ export function startAdminBot(): TelegramBot {
       const maxUses = raw === "0" ? null : parseInt(raw, 10);
 
       if (!session.pendingGc?.code || session.pendingGc.durationDays === undefined) {
-        await send(chatId, "❌ Session expired. Tap 🎁 Gift Code to start again.", { reply_markup: adminKeyboard() });
+        await send(chatId, "❌ Session expired. Tap 🎁 Gift Codes to start again.", { reply_markup: adminKeyboard() });
         return;
       }
 
       const { code, durationDays } = session.pendingGc;
       session.pendingGc = undefined;
 
-      // Check for duplicate code
       const existing = await db
         .select()
         .from(giftCodesTable)
         .where(eq(giftCodesTable.code, code));
 
       if (existing.length > 0) {
-        await send(
-          chatId,
-          `❌ Code \`${code}\` already exists. Tap 🎁 Gift Code to create a new one.`,
-          { reply_markup: adminKeyboard() }
-        );
+        await send(chatId, `❌ Code \`${code}\` already exists. Tap 🎁 Gift Codes to create a new one.`, { reply_markup: adminKeyboard() });
         return;
       }
 
-      await db.insert(giftCodesTable).values({
-        code,
-        durationDays,
-        planName: "premium",
-        maxUses,
-        usedCount: 0,
-      });
+      await db.insert(giftCodesTable).values({ code, durationDays, planName: "premium", maxUses, usedCount: 0 });
 
       await send(
         chatId,
@@ -563,7 +551,7 @@ export function startAdminBot(): TelegramBot {
         `🎟️ Code: \`${code}\`\n` +
         `⏳ Duration: *${durationLabel(durationDays)}*\n` +
         `👥 Max Uses: *${usesLabel(maxUses)}*\n\n` +
-        `Share this code with users. They tap 🎁 Gift Code in the main bot and enter it.`,
+        `Share this with users — they tap 🎁 Gift Code in the bot and enter it.`,
         { reply_markup: giftTypeKeyboard() }
       );
       return;
@@ -572,9 +560,24 @@ export function startAdminBot(): TelegramBot {
     // ── 📢 Broadcast ──
     if (data === "admin_broadcast") {
       session.step = "waiting_broadcast";
-      await send(chatId, "📢 *Broadcast*\n\nSend the message you want to broadcast to all users:\n_(This will be sent to every registered user)_", {
+      await send(chatId, "📢 *Broadcast*\n\nType the message to send to ALL users in the DMs bot:\n_(Supports Markdown: *bold*, _italic_, `code`)_", {
         reply_markup: backKeyboard(),
       });
+      return;
+    }
+
+    // ── 🔧 Maintenance Mode ──
+    if (data === "admin_maintenance") {
+      sharedState.maintenanceMode = !sharedState.maintenanceMode;
+      const status = sharedState.maintenanceMode;
+
+      await send(
+        chatId,
+        status
+          ? `🟡 *Maintenance Mode: ON*\n\nThe DMs bot is now in maintenance mode.\nAll users will see a maintenance message until you turn this off.`
+          : `🟢 *Maintenance Mode: OFF*\n\nThe DMs bot is now live again. Users can use it normally.`,
+        { reply_markup: adminKeyboard() }
+      );
       return;
     }
   });
@@ -588,66 +591,55 @@ export function startAdminBot(): TelegramBot {
 
     const session = getSession(chatId);
 
-    // ── Custom code input ──
+    // ── Custom gift code input ──
     if (session.step === "waiting_custom_code") {
       const code = text.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
       if (code.length < 3) {
         await bot.sendMessage(chatId, "❌ Code must be at least 3 characters. Try again:", { parse_mode: "Markdown" });
         return;
       }
-
       session.step = "idle";
       session.pendingGc = { code };
-
       await bot.sendMessage(
         chatId,
-        `✅ Code set: \`${code}\`\n\nNow select the *duration* for this code:`,
+        `✅ Code set: \`${code}\`\n\nNow select the *duration*:`,
         { parse_mode: "Markdown", reply_markup: giftDurationKeyboard() }
       );
       return;
     }
 
-    // ── Ban flow ──
+    // ── Ban input ──
     if (session.step === "waiting_ban_id") {
       const targetId = parseInt(text.trim(), 10);
       if (isNaN(targetId)) {
-        await bot.sendMessage(chatId, "❌ Invalid Chat ID. Send a numeric chat ID.", { parse_mode: "Markdown" });
+        await bot.sendMessage(chatId, "❌ Invalid Chat ID. Send a numeric chat ID only.", { parse_mode: "Markdown" });
         return;
       }
 
       const now = new Date();
-      const existing = await db
-        .select()
-        .from(botUsersTable)
-        .where(eq(botUsersTable.chatId, targetId));
+      const existing = await db.select().from(botUsersTable).where(eq(botUsersTable.chatId, targetId));
 
       if (existing.length > 0) {
-        await db
-          .update(botUsersTable)
-          .set({ banned: true, bannedAt: now })
-          .where(eq(botUsersTable.chatId, targetId));
+        await db.update(botUsersTable).set({ banned: true, bannedAt: now }).where(eq(botUsersTable.chatId, targetId));
       } else {
-        await db
-          .insert(botUsersTable)
-          .values({ chatId: targetId, banned: true, bannedAt: now });
+        await db.insert(botUsersTable).values({ chatId: targetId, banned: true, bannedAt: now });
       }
 
-      bot
-        .sendMessage(targetId, "🚫 You have been *banned* from using this bot. Contact @SHUBHxSELLER if you believe this is an error.", {
-          parse_mode: "Markdown",
-        })
-        .catch(() => {});
+      bot.sendMessage(
+        targetId,
+        "🚫 You have been *banned* from using this bot.\n\nContact @SHUBHxSELLER if you believe this is an error.",
+        { parse_mode: "Markdown" }
+      ).catch(() => {});
 
       session.step = "idle";
-      await bot.sendMessage(
-        chatId,
-        `✅ User \`${targetId}\` has been banned.`,
-        { parse_mode: "Markdown", reply_markup: adminKeyboard() }
-      );
+      await bot.sendMessage(chatId, `✅ User \`${targetId}\` has been banned.`, {
+        parse_mode: "Markdown",
+        reply_markup: adminKeyboard(),
+      });
       return;
     }
 
-    // ── Broadcast flow ──
+    // ── Broadcast ──
     if (session.step === "waiting_broadcast") {
       session.step = "idle";
 
